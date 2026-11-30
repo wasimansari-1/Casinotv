@@ -39,24 +39,26 @@ let _currentStickySession = Math.floor(Math.random() * 8000) + 1000;
 const _tableSessionMap = new Map();
 
 function getSessionForTable(tableId) {
-  if (!tableId) return _currentStickySession;
+  if (!tableId) return _currentStickySession || 10001;
   const tid = String(tableId);
-  if (!_tableSessionMap.has(tid)) {
-    let hash = 0;
-    for (let i = 0; i < tid.length; i++) {
-      hash = (hash << 5) - hash + tid.charCodeAt(i);
-      hash |= 0;
-    }
-    _tableSessionMap.set(tid, (Math.abs(hash) % 8000) + 1000);
+  const tableKeys = Object.keys(GAME_MAP);
+  const idx = tableKeys.indexOf(tid);
+  if (idx >= 0) {
+    return 10001 + idx; // 10001 to 10017 (Strict 1:1 mapped to each live dealer table)
   }
-  return _tableSessionMap.get(tid);
+  let hash = 0;
+  for (let i = 0; i < tid.length; i++) {
+    hash = (hash << 5) - hash + tid.charCodeAt(i);
+    hash |= 0;
+  }
+  return 10050 + (Math.abs(hash) % 500);
 }
 
 function rotateTableSession(tableId, reason = "") {
   if (!tableId) return rotateStickySession(reason);
   const tid = String(tableId);
   const current = getSessionForTable(tid);
-  const next = ((current + 37) % 8000) + 1000;
+  const next = current + 100;
   _tableSessionMap.set(tid, next);
   console.log(
     `[StreamCore] 🔄 Rotated sticky session for table ${tid}: #${current} -> #${next} (Reason: ${reason || "table rotation"})`,
@@ -66,11 +68,13 @@ function rotateTableSession(tableId, reason = "") {
 
 function getEffectiveProxyUrl(proxyUrlStr, sessionOverride = null) {
   if (!proxyUrlStr) return null;
-  // Strip invalid/unsupported country or session appendages for Webshare (prevents HTTP 502/400)
+  // Map Webshare residential proxy to Indian 8-Hour Sticky Residential Sessions
   if (proxyUrlStr.includes("webshare.io")) {
-    if (proxyUrlStr.includes("bbmraujs")) {
-      return proxyUrlStr.replace(/bbmraujs(?:-in)?(?:-rotate)?(?:-\w+)?/, "bbmraujs");
-    }
+    const session = sessionOverride || _currentStickySession || 10001;
+    return proxyUrlStr.replace(
+      /bbmraujs(?:-in)?(?:-rotate)?(?:-[\w\d]+)?/,
+      `bbmraujs-in-${session}`,
+    );
   }
   return proxyUrlStr;
 }
@@ -492,14 +496,81 @@ function getCleanIndianIp(key = "") {
   return CLEAN_INDIAN_IPS[hash % CLEAN_INDIAN_IPS.length];
 }
 
-// 5-Provider Multi-Account Redundancy Pool (Prioritized)
+// Enterprise Multi-Provider Multi-Account Redundancy Pool (Prioritized & 1:1 Bound)
 const PROVIDERS = {
   shan444: {
     name: "Shan444",
     base: "https://shan444.com",
     casinoBase: "https://casino.shan444.com",
     accounts: [
-      { user: "sdemo", pass: "Asdf12345", session: 1001 },
+      { user: "akashi", pass: "Abcd123", session: 10001 },
+      { user: "anshk", pass: "Abcd123", session: 10002 },
+      { user: "kumark", pass: "Abcd123", session: 10003 },
+      { user: "varsha", pass: "Abcd123", session: 10004 },
+      { user: "sapank", pass: "Abcd123", session: 10005 },
+      { user: "rajuk321", pass: "Abcd123", session: 10006 },
+      { user: "kirti01", pass: "Abcd123", session: 10007 },
+      { user: "umar07", pass: "Abcd123", session: 10008 },
+      { user: "taniya07", pass: "Abcd123", session: 10009 },
+      { user: "pujal", pass: "Abcd123", session: 10010 },
+      { user: "tinakumari", pass: "Abcd123", session: 10011 },
+      { user: "pritikumari", pass: "Abcd123", session: 10012 },
+      { user: "soni07", pass: "Abcd123", session: 10013 },
+      { user: "kumari123", pass: "Abcd123", session: 10014 },
+      { user: "pankajk09", pass: "Abcd123", session: 10015 },
+      { user: "prince897", pass: "Abcd123", session: 10016 },
+      { user: "gedeg", pass: "Abcd123", session: 10017 },
+      { user: "khushi077", pass: "Abcd123", session: 10018 },
+    ],
+  },
+  nice444: {
+    name: "Nice444",
+    base: "https://nice444.com",
+    casinoBase: "https://casino.nice444.com",
+    accounts: [
+      { user: "mohitk99", pass: "Abcd123", session: 10001 },
+      { user: "sameerk77", pass: "Abcd123", session: 10002 },
+      { user: "wasimhz", pass: "Abcd123", session: 10003 },
+      { user: "priyamk99", pass: "Abcd123", session: 10004 },
+      { user: "nityasingh", pass: "Abcd123", session: 10005 },
+      { user: "taniyamirza", pass: "Abcd123", session: 10006 },
+      { user: "sanjayk990", pass: "Abcd123", session: 10007 },
+      { user: "maheshrana77", pass: "Abcd123", session: 10008 },
+      { user: "rahulkumar0", pass: "Abcd123", session: 10009 },
+      { user: "rajababu99", pass: "Abcd123", session: 10010 },
+      { user: "riyanparag", pass: "Abcd123", session: 10011 },
+      { user: "nityaig", pass: "Abcd123", session: 10012 },
+      { user: "yasnaya09", pass: "Abcd123", session: 10013 },
+      { user: "taniyax7", pass: "Abcd123", session: 10014 },
+      { user: "mrsujan", pass: "Abcd123", session: 10015 },
+      { user: "ronysingh11", pass: "Abcd123", session: 10016 },
+      { user: "harishbabu", pass: "Abcd123", session: 10017 },
+      { user: "wasimansari99", pass: "Abcd123", session: 10018 },
+      { user: "umeshk55", pass: "Abcd123", session: 10019 },
+    ],
+  },
+  boat444: {
+    name: "Boat444",
+    base: "https://boat444.com",
+    casinoBase: "https://casino.boat444.com",
+    accounts: [
+      { user: "ahamkumar", pass: "Asdf123", session: 10001 },
+      { user: "nikhil89", pass: "Asdf123", session: 10002 },
+      { user: "guest", pass: "Asdf123", session: 10003 },
+      { user: "ritukumari", pass: "Asdf123", session: 10004 },
+      { user: "surajkumar1", pass: "Asdf123", session: 10005 },
+      { user: "kumarsurya", pass: "Asdf123", session: 10006 },
+      { user: "kirtikumar", pass: "Asdf123", session: 10007 },
+      { user: "newk07", pass: "Asdf123", session: 10008 },
+      { user: "kimmi90", pass: "Asdf123", session: 10009 },
+      { user: "jimmikumar", pass: "Asdf123", session: 10010 },
+      { user: "bittukumar", pass: "Asdf123", session: 10011 },
+      { user: "koka09", pass: "Asdf123", session: 10012 },
+      { user: "komal78", pass: "Asdf123", session: 10013 },
+      { user: "sugam34", pass: "Asdf123", session: 10014 },
+      { user: "kumari78", pass: "Asdf123", session: 10015 },
+      { user: "ranik077", pass: "Asdf123", session: 10016 },
+      { user: "tridha", pass: "Asdf123", session: 10017 },
     ],
   },
   cbtf: {
@@ -507,10 +578,9 @@ const PROVIDERS = {
     base: "https://cbtfexchange.com",
     casinoBase: "https://casino.cbtfexchange.com",
     accounts: [
-      { user: "pridev", pass: "Asdf1234", siteKey: "2", session: Math.floor(Math.random() * 8000) + 1000 },
-      { user: "khans12", pass: "Asdf1234", siteKey: "2", session: Math.floor(Math.random() * 8000) + 1000 },
-      { user: "warsa12", pass: "Asdf1234", siteKey: "2", session: Math.floor(Math.random() * 8000) + 1000 },
-      ...(process.env.CBTF_USER4 ? [{ user: process.env.CBTF_USER4, pass: process.env.CBTF_PASS4 || "Asdf1234", siteKey: "2", session: Math.floor(Math.random() * 8000) + 1000 }] : []),
+      { user: "pridev", pass: "Asdf1234", siteKey: "2", session: 10001 },
+      { user: "khans12", pass: "Asdf1234", siteKey: "2", session: 10002 },
+      { user: "warsa12", pass: "Asdf1234", siteKey: "2", session: 10003 },
     ],
   },
   startexch: {
@@ -518,47 +588,36 @@ const PROVIDERS = {
     base: "https://startexch99.com",
     casinoBase: "https://casino.startexch99.com",
     accounts: [
-      { user: "smdemo", pass: "Asdf12345", session: Math.floor(Math.random() * 8000) + 1000 },
-      { user: "suraj01s", pass: "Asdf12345", session: Math.floor(Math.random() * 8000) + 1000 },
-      { user: "santosh01s", pass: "Asdf12345", session: Math.floor(Math.random() * 8000) + 1000 },
+      { user: "smdemo", pass: "Asdf12345", session: 10001 },
+      { user: "suraj01s", pass: "Asdf12345", session: 10002 },
+      { user: "santosh01s", pass: "Asdf12345", session: 10003 },
     ],
   },
   asstarplay: {
     name: "Asstarplay",
     base: "https://asstarplay.com",
     casinoBase: "https://casino.asstarplay.com",
-    accounts: [{ user: "zak1984", pass: "Asdf123", session: Math.floor(Math.random() * 8000) + 1000 }],
-  },
-  nice444: {
-    name: "Nice444",
-    base: "https://nice444.com",
-    casinoBase: "https://casino.nice444.com",
-    accounts: [
-      { user: "demo52", pass: "Asdf1234", session: Math.floor(Math.random() * 8000) + 1000 },
-      { user: "rio001", pass: "Asdf1234", session: Math.floor(Math.random() * 8000) + 1000 },
-    ],
+    accounts: [{ user: "zak1984", pass: "Asdf123", session: 10001 }],
   },
 };
 
-// Sharding & Dynamic Human Rotation: Deterministically map each table to an account (~5-6 tables per user)
-// Every 30 minutes, table assignments rotate naturally so no single account stays locked to the same tables forever (mimics real human casino floor browsing!)
+// Strict 1:1 Binding: Deterministically map each table to a single dedicated user account
+// Table index 0 -> Account 0, Table index 1 -> Account 1, etc.
+// ZERO cross-table account collisions!
 const _tableAccountOffsets = new Map();
 
-function getAccountForTable(tableId, provKey = "cbtf", attemptOffset = 0) {
-  const provider = PROVIDERS[provKey] || PROVIDERS.cbtf;
+function getAccountForTable(tableId, provKey = "shan444", attemptOffset = 0) {
+  const provider = PROVIDERS[provKey] || PROVIDERS.shan444;
   const accounts = provider.accounts;
   if (!accounts || accounts.length === 0) return null;
   const tableKeys = Object.keys(GAME_MAP);
   const idx = tableKeys.indexOf(String(tableId));
   const baseIdx = idx >= 0 ? idx : Math.abs(String(tableId).charCodeAt(0));
 
-  // Dynamic 30-minute rotation epoch
-  const ROTATION_EPOCH_MS = 30 * 60 * 1000;
-  const epoch = Math.floor(Date.now() / ROTATION_EPOCH_MS);
+  // Strict 1:1 binding: Table index maps directly to account index!
+  // Only offset when retrying or failover within the same provider
   const storedOffset = _tableAccountOffsets.get(String(tableId)) || 0;
-
-  // Offset rotates by epoch, stored failure offset, and attemptOffset for instant smart failover
-  const accountIdx = (baseIdx + epoch + storedOffset + attemptOffset) % accounts.length;
+  const accountIdx = (baseIdx + storedOffset + attemptOffset) % accounts.length;
   return accounts[accountIdx];
 }
 
@@ -580,6 +639,12 @@ const providerHealth = {
     failureCount: 0,
   },
   nice444: {
+    status: "STANDBY",
+    lastSuccess: null,
+    lastError: null,
+    failureCount: 0,
+  },
+  boat444: {
     status: "STANDBY",
     lastSuccess: null,
     lastError: null,
@@ -631,6 +696,7 @@ function getFailoverStatus() {
 const sessionState = {
   shan444: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
   nice444: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
+  boat444: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
   startexch: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
   asstarplay: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
   cbtf: { token: null, expiresAt: 0, accountIndex: 0, inFlight: null },
@@ -846,8 +912,9 @@ class ProviderManager {
   constructor() {
     this.providers = {
       shan444: this._createProviderState("shan444", "Shan444"),
-      startexch: this._createProviderState("startexch", "Startexch99"),
       nice444: this._createProviderState("nice444", "Nice444"),
+      boat444: this._createProviderState("boat444", "Boat444"),
+      startexch: this._createProviderState("startexch", "Startexch99"),
       asstarplay: this._createProviderState("asstarplay", "Asstarplay"),
       cbtf: this._createProviderState("cbtf", "CBTFexchange"),
     };
@@ -1310,10 +1377,10 @@ async function getWatchUrl(eventId, options = {}) {
     }
 
     try {
-      // Sticky Provider Priority: Always prioritize active primary provider (Nice444 first)
-      // When primary fails, instant 0.1s autonomous failover to next working provider
+      // Sticky Provider Priority: Always prioritize active primary provider (Shan444 first)
+      // When primary fails, instant 0.1s autonomous failover to next working provider (Nice444 -> Boat444)
       const activeKey = _activePrimaryProvider;
-      const fallbackKeys = ["shan444", "nice444", "cbtf", "startexch", "asstarplay"].filter(
+      const fallbackKeys = ["shan444", "nice444", "boat444", "startexch", "cbtf", "asstarplay"].filter(
         (k) => k !== activeKey,
       );
       const providerList = [activeKey, ...fallbackKeys];
@@ -1975,6 +2042,55 @@ async function invalidateWatchUrl(eventId) {
   await redisClient.del(cacheKey).catch(() => {});
 }
 
+// ============================================================================
+// Enterprise Autonomous Background Harvester & Pre-Warming Daemon
+// Keeps all 17 tables pre-warmed & active in Redis 24/7 with zero end-user latency.
+// Each table strictly bound to its own 1:1 account and sticky residential IP.
+// ============================================================================
+let _harvesterRunning = false;
+
+async function prewarmAllTables() {
+  if (_harvesterRunning) return;
+  _harvesterRunning = true;
+
+  try {
+    const tableIds = Object.keys(GAME_MAP);
+
+    for (const tableId of tableIds) {
+      try {
+        const cacheKey = `watchlink:${tableId}`;
+        const cached = await redisClient.get(cacheKey);
+
+        // If cached and still valid for more than 2 minutes, skip (avoid unnecessary upstream hits)
+        if (cached && cached.url && cached.expiresAt && (cached.expiresAt - Date.now() > 120000)) {
+          continue;
+        }
+
+        // Fetch fresh stream link for this table using its dedicated account & proxy session
+        console.log(`[Harvester Daemon] 🎯 Pre-warming stream ticket for table ${tableId} (${GAME_MAP[tableId]?.name})...`);
+        await getWatchUrl(tableId, { forceFresh: true });
+
+        // Gentle 2-second throttle between tables to mimic human browsing pace
+        await new Promise((r) => setTimeout(r, 2000));
+      } catch (err) {
+        console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
+      }
+    }
+  } catch (err) {
+    console.error("[Harvester Daemon] Execution error:", err.message);
+  } finally {
+    _harvesterRunning = false;
+  }
+}
+
+function startHarvesterDaemon(intervalMs = 60000) {
+  console.log(`[Harvester Daemon] 🚀 Autonomous Table Harvester initialized (interval: ${intervalMs / 1000}s)`);
+  // Initial run after 5 seconds to let server & Redis initialize
+  setTimeout(() => prewarmAllTables(), 5000);
+  // Recurring health check every 60s
+  setInterval(() => prewarmAllTables(), intervalMs);
+}
+
 module.exports = {
   getAuthToken,
   invalidateAuthToken,
@@ -1989,6 +2105,8 @@ module.exports = {
   rotateTableAccount,
   getSportsWatchUrl,
   getLiveSportsEvents,
+  startHarvesterDaemon,
+  prewarmAllTables,
   GAME_MAP,
   PROVIDERS,
   UA,

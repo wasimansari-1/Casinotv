@@ -261,4 +261,12 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`🎯 API Tables List: http://localhost:${PORT}/api/stream/tables`);
   console.log(`🔌 WebRTC WebSocket Tunnel: http://localhost:${PORT}/api/stream/ws`);
   console.log(`=================================================`);
+
+  // Start Autonomous 1:1 Table Harvester Daemon (Pre-warms & auto-renews all 17 tables)
+  try {
+    const { startHarvesterDaemon } = require("./streamCore");
+    startHarvesterDaemon();
+  } catch (err) {
+    console.warn("[Harvester] Could not initialize daemon:", err.message);
+  }
 });
