@@ -57,6 +57,19 @@ const sportsPingCache = new Map(); // targetUrl -> { data, timestamp }
 const sportsTokenCache = new Map(); // eventId/streamId -> { streamId, token, wsUrl, hlsUrl, expiresAt }
 const inFlightSportsPlayers = new Map(); // deduplicate concurrent requests for same match
 
+// Cross-PM2 / Cluster eviction listener via Redis Pub/Sub
+redisClient.subscribe("sports:evict", (msg) => {
+  if (msg && msg.eventId) {
+    const eid = String(msg.eventId);
+    const bid = betfairIdCache.get(eid) || eid;
+    sportsWatchLinkCache.delete(`sports_watchlink:${eid}`);
+    sportsWatchLinkCache.delete(`sports_watchlink:${bid}`);
+    sportsPlayerCache.delete(`sports_player_${eid}`);
+    sportsTokenCache.delete(eid);
+    inFlightSportsPlayers.delete(eid);
+  }
+}).catch(() => {});
+
 const SPORTS_HTML_TTL = 30000; // 30 seconds fresh HTML cache in RAM & Redis for live sports feeds
 
 // Resolve accurate JWT expiry for LTVE play tokens (usually 60-120s)
@@ -1260,7 +1273,7 @@ router.get("/player/:eventId", async (req, res) => {
     }
   }
 
-  // 3. In-flight single-flight deduplication
+  // 3. In-flight single-flight deduplication (Process local)
   if (inFlightSportsPlayers.has(eventId)) {
     try {
       const html = await inFlightSportsPlayers.get(eventId);
@@ -1273,6 +1286,28 @@ router.get("/player/:eventId", async (req, res) => {
       );
       return res.send(html);
     } catch (_) {}
+  }
+
+  // 4. Cluster Distributed Mutex + Pub/Sub instant deduplication across PM2 workers
+  const clusterLockKey = `sports_player:${eventId}`;
+  const acquiredLock = await redisClient.acquireLock(clusterLockKey, 15);
+  if (!acquiredLock) {
+    // Another worker is already fetching this match! Wait via Pub/Sub (instant ~1ms wake up)
+    const unlocked = await redisClient.waitForLock(clusterLockKey, 10000, 200);
+    if (unlocked) {
+      const redisHtmlAfterWait = await redisClient.get(`html:sports:${eventId}`);
+      if (redisHtmlAfterWait && typeof redisHtmlAfterWait === "string" && redisHtmlAfterWait.includes("cfg")) {
+        const freshHtml = injectSportsTokenIntoHtml(redisHtmlAfterWait, activeTokenObj, eventId);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        res.setHeader("Permissions-Policy", "unload=*");
+        res.setHeader(
+          "Content-Security-Policy",
+          securityEngine.getFrameAncestorsCSP(),
+        );
+        return res.send(freshHtml);
+      }
+    }
   }
 
   const task = (async () => {
@@ -1488,6 +1523,9 @@ router.get("/player/:eventId", async (req, res) => {
     return res.send(finalHtml);
   } finally {
     inFlightSportsPlayers.delete(eventId);
+    if (acquiredLock) {
+      await redisClient.releaseLock(clusterLockKey).catch(() => {});
+    }
   }
 });
 
@@ -1514,6 +1552,9 @@ router.all("/evict", express.json(), async (req, res) => {
     await redisClient.del(`sports_watchlink:${betfairId}`).catch(() => {});
     await redisClient.del(`html:sports:${eventId}`).catch(() => {});
     await redisClient.del(`table_token:sports:${eventId}`).catch(() => {});
+
+    // Broadcast eviction across all PM2 workers instantly via Pub/Sub
+    redisClient.publish("sports:evict", { eventId, reason, ts: Date.now() }).catch(() => {});
 
     rotateTableSession(betfairId, `Sports eviction: ${reason}`);
     return res.json({

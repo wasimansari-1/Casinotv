@@ -5,13 +5,16 @@
  */
 
 const Redis = require('ioredis');
+const EventEmitter = require('events');
 
 class RedisClient {
   constructor() {
     this.redisUrl = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
     this.prefix = process.env.REDIS_KEY_PREFIX || 'casinotv:';
     this.isConnected = false;
+    this.subConnected = false;
     this.client = null;
+    this.subClient = null;
     this.workerId = `worker_${process.pid}_${Math.random().toString(36).substring(2, 7)}`;
     
     // In-memory fallback store
@@ -19,12 +22,17 @@ class RedisClient {
     this.memoryLocks = new Map(); // key -> { owner, expiresAt }
     this.memoryMetrics = new Map(); // key -> field -> value
 
+    // Pub/Sub event emitter & channel registry
+    this.events = new EventEmitter();
+    this.events.setMaxListeners(200);
+    this.subscribedChannels = new Set();
+
     this._init();
   }
 
   _init() {
     try {
-      this.client = new Redis(this.redisUrl, {
+      const redisOptions = {
         lazyConnect: true,
         maxRetriesPerRequest: 1,
         connectTimeout: 3000,
@@ -33,9 +41,11 @@ class RedisClient {
           if (times > 10) return null; // Stop reconnecting after 10 attempts
           return Math.min(times * 1000, 5000);
         }
-      });
+      };
 
-      // Suppress unhandled error events
+      // 1. Primary command client (GET, SET, DEL, Mutex)
+      this.client = new Redis(this.redisUrl, redisOptions);
+
       this.client.on('error', (err) => {
         if (this.isConnected) {
           console.warn('[Redis] Connection error, degrading to in-memory fallback:', err.message);
@@ -52,19 +62,122 @@ class RedisClient {
         this.isConnected = false;
       });
 
-      // Attempt initial connection asynchronously
       this.client.connect().catch((err) => {
         this.isConnected = false;
-        console.log(`[Redis] Redis offline or not running (${err.code || err.message}). Operating in high-performance in-memory fallback mode.`);
+        console.log(`[Redis] Redis offline (${err.code || err.message}). Operating in high-performance in-memory fallback mode.`);
       });
+
+      // 2. Dedicated Pub/Sub subscriber client (never blocks commands)
+      this.subClient = new Redis(this.redisUrl, redisOptions);
+
+      this.subClient.on('error', (err) => {
+        this.subConnected = false;
+      });
+
+      this.subClient.on('connect', () => {
+        this.subConnected = true;
+        console.log(`[Redis PubSub] Subscriber connected. Instant wake-up active.`);
+        // Re-subscribe to any active channels on reconnect
+        for (const fullChannel of this.subscribedChannels) {
+          this.subClient.subscribe(fullChannel).catch(() => {});
+        }
+      });
+
+      this.subClient.on('close', () => {
+        this.subConnected = false;
+      });
+
+      this.subClient.on('message', (fullChannel, message) => {
+        try {
+          this.events.emit(fullChannel, message);
+        } catch (_) {}
+      });
+
+      this.subClient.connect().catch(() => {
+        this.subConnected = false;
+      });
+
     } catch (e) {
       this.isConnected = false;
+      this.subConnected = false;
       console.warn('[Redis] Redis client initialization failed:', e.message);
     }
   }
 
   _k(key) {
     return key.startsWith(this.prefix) ? key : `${this.prefix}${key}`;
+  }
+
+  // --- Pub/Sub Engine (Zero-Crash & High-Speed Notification) ---
+
+  /**
+   * Publish a message to a channel.
+   * Delivers instantly (0ms) to in-process listeners AND broadcasts across Redis cluster.
+   */
+  async publish(channel, message) {
+    const fullChannel = this._k(`pubsub:${channel}`);
+    const payload = typeof message === 'object' ? JSON.stringify(message) : String(message);
+
+    // 1. Deliver instantly to local process subscribers
+    try {
+      this.events.emit(fullChannel, payload);
+    } catch (_) {}
+
+    // 2. Broadcast across Redis cluster to other PM2 workers
+    if (this.isConnected && this.client) {
+      try {
+        await this.client.publish(fullChannel, payload);
+        return true;
+      } catch (err) {
+        // Safe fallback - zero crash
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Subscribe to a channel.
+   * Returns an unsubscribe function for zero-leak cleanup.
+   */
+  async subscribe(channel, callback) {
+    const fullChannel = this._k(`pubsub:${channel}`);
+
+    const listener = (raw) => {
+      try {
+        const parsed = (typeof raw === 'string' && (raw.startsWith('{') || raw.startsWith('[')))
+          ? JSON.parse(raw)
+          : raw;
+        callback(parsed, channel);
+      } catch (_) {
+        callback(raw, channel);
+      }
+    };
+
+    this.events.on(fullChannel, listener);
+
+    // Register with Redis subscriber client if not already subscribed
+    if (!this.subscribedChannels.has(fullChannel)) {
+      this.subscribedChannels.add(fullChannel);
+      if (this.subConnected && this.subClient) {
+        try {
+          await this.subClient.subscribe(fullChannel);
+        } catch (_) {}
+      }
+    }
+
+    // Return cleanup / unsubscribe callback
+    return () => {
+      try {
+        this.events.removeListener(fullChannel, listener);
+        if (this.events.listenerCount(fullChannel) === 0) {
+          this.subscribedChannels.delete(fullChannel);
+          if (this.subConnected && this.subClient) {
+            this.subClient.unsubscribe(fullChannel).catch(() => {});
+          }
+        }
+      } catch (_) {}
+    };
   }
 
   // --- Key-Value Cache Operations ---
@@ -163,7 +276,7 @@ class RedisClient {
   }
 
   /**
-   * Release a distributed lock.
+   * Release a distributed lock and broadcast instant wake-up event via Pub/Sub.
    */
   async releaseLock(lockKey) {
     const fullKey = this._k(`lock:${lockKey}`);
@@ -187,33 +300,93 @@ class RedisClient {
     if (existing && existing.owner === this.workerId) {
       this.memoryLocks.delete(fullKey);
     }
+
+    // Instant Pub/Sub broadcast: wake up any waiting workers in 0-1ms!
+    this.publish(`lock:${lockKey}`, { status: 'released', workerId: this.workerId, ts: Date.now() }).catch(() => {});
+
     return true;
   }
 
   /**
    * Wait for a lock held by another worker to be released.
+   * Uses Pub/Sub for instant (~1ms) event-driven wake up, with polling safety fallback.
    */
   async waitForLock(lockKey, maxWaitMs = 10000, pollIntervalMs = 200) {
     const startTime = Date.now();
     const fullKey = this._k(`lock:${lockKey}`);
 
-    while (Date.now() - startTime < maxWaitMs) {
-      if (this.isConnected && this.client) {
-        try {
-          const exists = await this.client.exists(fullKey);
-          if (!exists) return true; // Lock released!
-        } catch (_) {
-          this.isConnected = false;
-        }
-      } else {
-        const item = this.memoryLocks.get(fullKey);
-        if (!item || Date.now() > item.expiresAt) {
-          return true; // Lock released!
-        }
+    // Fast check: Is lock already free?
+    if (this.isConnected && this.client) {
+      try {
+        const exists = await this.client.exists(fullKey);
+        if (!exists) return true; // Lock released!
+      } catch (_) {
+        this.isConnected = false;
       }
-      await new Promise(r => setTimeout(r, pollIntervalMs));
+    } else {
+      const item = this.memoryLocks.get(fullKey);
+      if (!item || Date.now() > item.expiresAt) {
+        return true; // Lock released!
+      }
     }
-    return false; // Timed out
+
+    return new Promise(async (resolve) => {
+      let isResolved = false;
+      let unsubscribe = null;
+      let pollTimer = null;
+
+      const cleanup = () => {
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (unsubscribe) {
+          try { unsubscribe(); } catch (_) {}
+          unsubscribe = null;
+        }
+      };
+
+      const finish = (result) => {
+        if (!isResolved) {
+          isResolved = true;
+          cleanup();
+          resolve(result);
+        }
+      };
+
+      // 1. Pub/Sub instant event listener (0-1ms wake up!)
+      try {
+        unsubscribe = await this.subscribe(`lock:${lockKey}`, (msg) => {
+          if (msg && (msg.status === 'released' || msg === 'released')) {
+            finish(true);
+          }
+        });
+      } catch (_) {}
+
+      // 2. Fallback polling loop (safety net against network drops or missed events)
+      pollTimer = setInterval(async () => {
+        if (Date.now() - startTime >= maxWaitMs) {
+          finish(false); // Timed out
+          return;
+        }
+
+        if (this.isConnected && this.client) {
+          try {
+            const exists = await this.client.exists(fullKey);
+            if (!exists) {
+              finish(true);
+            }
+          } catch (_) {
+            this.isConnected = false;
+          }
+        } else {
+          const item = this.memoryLocks.get(fullKey);
+          if (!item || Date.now() > item.expiresAt) {
+            finish(true);
+          }
+        }
+      }, pollIntervalMs);
+    });
   }
 
   // --- Metrics and Counter Operations ---
@@ -279,9 +452,11 @@ class RedisClient {
   getStatus() {
     return {
       connected: this.isConnected,
+      subConnected: this.subConnected,
       mode: this.isConnected ? 'redis_distributed' : 'in_memory_fallback',
       url: this.redisUrl.replace(/:[^:@]*@/, ':***@'),
       workerId: this.workerId,
+      subscribedChannels: Array.from(this.subscribedChannels),
       memoryKeysCount: this.memoryStore.size,
       memoryLocksCount: this.memoryLocks.size
     };
