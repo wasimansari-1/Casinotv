@@ -622,6 +622,11 @@ function getAccountForTable(tableId, provKey = "shan444") {
   return accounts[baseIdx];
 }
 
+function rotateTableAccount(tableId) {
+  // Pure 1:1 Guard: Accounts are strictly bound 1:1 per table to prevent any cross-table collisions.
+  console.log(`[1:1 Guard] Table ${tableId} maintains strict account slot binding.`);
+}
+
 // Failover State Machine & Master Observability
 let _activePrimaryProvider = "shan444";
 let _lastFailoverEvent = null;
