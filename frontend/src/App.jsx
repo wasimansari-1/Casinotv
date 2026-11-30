@@ -105,7 +105,7 @@ export default function App() {
       .then(data => {
         if (data.events && data.events.length > 0) {
           setSportsEvents(data.events);
-          const liveMatch = data.events.find(e => e.inPlay) || data.events[0];
+          const liveMatch = data.events.find(e => e.hasTv || e.isStreaming) || data.events.find(e => e.inPlay) || data.events[0];
           setSelectedSportMatch(liveMatch);
           if (liveMatch && liveMatch.sportName) {
             setActiveSportFilter(liveMatch.sportName);
@@ -556,12 +556,16 @@ export default function App() {
                         <h2 className="text-sm font-semibold text-white tracking-wide">
                           {selectedSportMatch?.name || 'Select a Match to Watch Live'}
                         </h2>
-                        {selectedSportMatch?.inPlay ? (
+                        {selectedSportMatch?.hasTv || selectedSportMatch?.isStreaming ? (
                           <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                            LIVE NOW
+                            📺 LIVE TV
+                          </span>
+                        ) : selectedSportMatch?.inPlay ? (
+                          <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                            ⚡ LIVE ODDS
                           </span>
                         ) : (
-                          <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30">
+                          <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-slate-500/20 text-slate-400 border border-slate-500/30">
                             UPCOMING
                           </span>
                         )}
@@ -598,7 +602,7 @@ export default function App() {
                   {selectedSportMatch ? (
                     <iframe
                       key={`sports-${selectedSportMatch.id}-${reloadKey}`}
-                      src={`/api/stream/sports/player/${selectedSportMatch.id}?sportId=${selectedSportMatch.sportId}&t=${reloadKey}`}
+                      src={`/api/stream/sports/player/${selectedSportMatch.id}?sportId=${selectedSportMatch.sportId}&name=${encodeURIComponent(selectedSportMatch.name)}&t=${reloadKey}`}
                       title={selectedSportMatch.name}
                       className="absolute inset-0 w-full h-full border-none"
                       allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
@@ -637,13 +641,16 @@ export default function App() {
             {/* Right 4 Cols: Live Matches List */}
             <div className="lg:col-span-4 bg-[#0e121b] border border-white/10 rounded-2xl p-4 flex flex-col gap-3 shadow-xl max-h-[640px]">
               <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                <span className="text-xs font-semibold text-slate-300">Live Matches with TV</span>
-                <span className="text-[11px] text-slate-400">{filteredSports.length} matches</span>
+                <span className="text-xs font-semibold text-slate-300">Live Sports Matches</span>
+                <span className="text-[11px] text-slate-400">
+                  {filteredSports.length} total • <span className="text-emerald-400 font-semibold">{filteredSports.filter(m => m.hasTv || m.isStreaming).length} Live TV</span>
+                </span>
               </div>
 
               <div className="overflow-y-auto pr-1 flex flex-col gap-2 scrollbar-thin">
                 {filteredSports.map(match => {
                   const isCurrent = selectedSportMatch?.id === match.id;
+                  const hasLiveTv = Boolean(match.hasTv || match.isStreaming);
                   return (
                     <div
                       key={match.id}
@@ -655,7 +662,15 @@ export default function App() {
                       }`}
                     >
                       <div className="flex items-center gap-3">
-                        <span className={`w-2 h-2 rounded-full ${isCurrent ? 'bg-emerald-400 animate-pulse' : match.inPlay ? 'bg-emerald-500' : 'bg-slate-600'}`}></span>
+                        <span className={`w-2 h-2 rounded-full ${
+                          isCurrent 
+                            ? 'bg-emerald-400 animate-pulse' 
+                            : hasLiveTv 
+                            ? 'bg-emerald-400 animate-ping'
+                            : match.inPlay 
+                            ? 'bg-amber-400' 
+                            : 'bg-slate-600'
+                        }`}></span>
                         <div>
                           <div className="text-xs font-semibold text-white tracking-wide">{match.name}</div>
                           <div className="text-[10px] text-slate-400 mt-0.5">
@@ -665,11 +680,13 @@ export default function App() {
                       </div>
 
                       <span className={`text-[9px] uppercase font-bold px-2 py-0.5 rounded border ${
-                        match.inPlay
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        hasLiveTv
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-sm shadow-emerald-500/20 animate-pulse'
+                          : match.inPlay
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
                           : 'bg-white/5 text-slate-400 border-white/10'
                       }`}>
-                        {match.inPlay ? '● LIVE' : 'UPCOMING'}
+                        {hasLiveTv ? '📺 LIVE TV' : match.inPlay ? '⚡ IN-PLAY' : 'UPCOMING'}
                       </span>
                     </div>
                   );

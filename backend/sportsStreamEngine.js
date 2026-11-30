@@ -270,8 +270,8 @@ async function resolveBetfairEventId(rawId, sportId = "4") {
     return redisCached;
   }
 
-  // Query CBTF/Startexch/Nice444 getMarketsEventList without `key: '2'` to extract Betfair ID
-  const providerList = ["nice444", "cbtf", "startexch", "asstarplay"];
+  // Query CBTF/Startexch/Nice444/Shan444 getMarketsEventList with `key: "2"` to extract Betfair ID
+  const providerList = ["nice444", "shan444", "cbtf", "startexch", "asstarplay", "boat444"];
   const session = getSessionForTable(streamId);
 
   for (const provKey of providerList) {
@@ -290,7 +290,7 @@ async function resolveBetfairEventId(rawId, sportId = "4") {
             "User-Agent": UA,
             ...MOBILE_HEADERS,
           },
-          body: JSON.stringify({ eventId: streamId, sportId: String(sportId) }),
+          body: JSON.stringify({ eventId: streamId, sportId: String(sportId), key: "2" }),
           timeout: 3000,
         },
       ).catch(() => null);
@@ -312,7 +312,7 @@ async function resolveBetfairEventId(rawId, sportId = "4") {
               "User-Agent": UA,
               ...MOBILE_HEADERS,
             },
-            body: JSON.stringify({ eventId: streamId, sportId: String(sportId) }),
+            body: JSON.stringify({ eventId: streamId, sportId: String(sportId), key: "2" }),
             timeout: 6000,
           },
         );
@@ -383,7 +383,7 @@ async function getSportsWatchUrl(
   }
 
   const session = getSessionForTable(betfairId);
-  const providerList = ["nice444", "cbtf", "startexch", "asstarplay"];
+  const providerList = ["nice444", "shan444", "boat444", "cbtf", "startexch", "asstarplay"];
 
   for (const provKey of providerList) {
     const provider = PROVIDERS[provKey];
@@ -874,6 +874,7 @@ function renderProtectedDirectPlayer(betfairId, eventId, sportId = "4") {
 
 // 6. Native Minimalist Unavailable Screen matching original provider
 function renderNoTvHtml(matchName = "") {
+  const title = String(matchName || "Live Match").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   return `
     <!DOCTYPE html>
     <html lang="en">
@@ -882,13 +883,14 @@ function renderNoTvHtml(matchName = "") {
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>Sports TV</title>
       <style>
+        * { box-sizing: border-box; }
         html, body {
           margin: 0;
           padding: 0;
           width: 100%;
           height: 100%;
-          background: #000;
-          color: #64748b;
+          background: #090d16;
+          color: #94a3b8;
           font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
           display: flex;
           align-items: center;
@@ -896,15 +898,68 @@ function renderNoTvHtml(matchName = "") {
           text-align: center;
           overflow: hidden;
         }
-        .msg {
+        .container {
+          max-width: 440px;
+          padding: 24px;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 12px;
+        }
+        .icon-wrap {
+          width: 48px;
+          height: 48px;
+          border-radius: 14px;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 22px;
+        }
+        .badge {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 11px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.5px;
+          padding: 4px 10px;
+          border-radius: 9999px;
+          background: rgba(234, 179, 8, 0.12);
+          color: #facc15;
+          border: 1px solid rgba(234, 179, 8, 0.25);
+        }
+        .badge i {
+          width: 6px;
+          height: 6px;
+          border-radius: 50%;
+          background: #facc15;
+        }
+        .title {
           font-size: 14px;
+          font-weight: 600;
+          color: #f1f5f9;
+          letter-spacing: -0.2px;
+          line-height: 1.4;
+          max-width: 380px;
+        }
+        .desc {
+          font-size: 12px;
           color: #64748b;
-          letter-spacing: 0.2px;
+          line-height: 1.5;
+          margin: 0;
         }
       </style>
     </head>
     <body>
-      <div class="msg">This stream is not live right now. Waiting…</div>
+      <div class="container">
+        <div class="icon-wrap">📡</div>
+        <div class="badge"><i></i> Live Odds & Match In-Play</div>
+        <div class="title">${title}</div>
+        <p class="desc">No active satellite video broadcast upstream for this event.<br>Live scoreboards, match odds & market trading are active.</p>
+      </div>
     </body>
     </html>
   `;
@@ -1033,6 +1088,8 @@ router.get("/events", async (req, res) => {
                   ev?.oddsData?.inPlay ?? ev?.inPlay ?? false,
                 );
                 const isStreaming = Boolean(ev?.isStreaming ?? false);
+                const hasCachedLink = sportsWatchLinkCache.has(`sports_watchlink:${eid}`);
+                const hasTv = isStreaming || hasCachedLink;
                 result.push({
                   id: eid,
                   name: name,
@@ -1041,8 +1098,9 @@ router.get("/events", async (req, res) => {
                   tournament: ev.tournamentName || "",
                   inPlay: isInPlay,
                   isStreaming: isStreaming,
+                  hasTv: hasTv,
                   eventTime: ev.eventTime || "",
-                  tv: isStreaming,
+                  tv: hasTv,
                 });
               }
             }
@@ -1050,12 +1108,12 @@ router.get("/events", async (req, res) => {
         }
 
         if (result.length > 0) {
-          // Prioritize in-play and streaming matches at the top
+          // Prioritize confirmed TV feeds, then in-play matches at the top
           result.sort((a, b) => {
+            if (a.hasTv && !b.hasTv) return -1;
+            if (!a.hasTv && b.hasTv) return 1;
             if (a.inPlay && !b.inPlay) return -1;
             if (!a.inPlay && b.inPlay) return 1;
-            if (a.isStreaming && !b.isStreaming) return -1;
-            if (!a.isStreaming && b.isStreaming) return 1;
             return 0;
           });
 
@@ -1140,6 +1198,8 @@ router.get("/player/:eventId", async (req, res) => {
         ),
       );
   }
+
+  const matchNameParam = req.query.name || (sportsEventsCache.data && sportsEventsCache.data.find(e => e.id === eventId)?.name) || "";
 
   // Dedicated Multi-Provider Sports TV Stream Relay Engine
   const cacheKey = `sports_player_${eventId}`;
@@ -1276,7 +1336,7 @@ router.get("/player/:eventId", async (req, res) => {
             await new Promise((r) => setTimeout(r, 400));
             continue;
           }
-          return renderNoTvHtml();
+          return renderNoTvHtml(matchNameParam);
         }
 
         const rawHtml = await pageRes.text();
@@ -1291,7 +1351,7 @@ router.get("/player/:eventId", async (req, res) => {
             rotateTableSession(eventId, "Stream unavailable");
             continue;
           }
-          return renderNoTvHtml();
+          return renderNoTvHtml(matchNameParam);
         }
 
         // Instant Pre-Warm Ping Handshake: Acquire JWT token and stream info immediately
@@ -1388,12 +1448,16 @@ router.get("/player/:eventId", async (req, res) => {
         const isNoTv =
           err.message &&
           (err.message.includes("No live TV") ||
-            err.message.includes("Stream not found"));
+            err.message.includes("Stream not found") ||
+            err.message.includes("Unable to create watch link") ||
+            err.message.includes("No stream URL") ||
+            err.message.includes("422") ||
+            err.message.includes("404"));
         if (isNoTv) {
           console.log(
-            `[SportsEngine] Match ${eventId} has no active satellite broadcast feed upstream.`,
+            `[SportsEngine] Match ${eventId} has no active satellite broadcast feed upstream (${err.message}).`,
           );
-          return renderNoTvHtml();
+          return renderNoTvHtml(matchNameParam);
         }
 
         console.error(
@@ -1405,10 +1469,10 @@ router.get("/player/:eventId", async (req, res) => {
           await new Promise((r) => setTimeout(r, 400));
           continue;
         }
-        return renderNoTvHtml();
+        return renderNoTvHtml(matchNameParam);
       }
     }
-    return renderNoTvHtml();
+    return renderNoTvHtml(matchNameParam);
   })();
 
   inFlightSportsPlayers.set(eventId, task);
