@@ -603,10 +603,8 @@ const PROVIDERS = {
 
 // Strict 1:1 Binding: Deterministically map each table to a single dedicated user account
 // Table index 0 -> Account 0, Table index 1 -> Account 1, etc.
-// ZERO cross-table account collisions!
-const _tableAccountOffsets = new Map();
-
-function getAccountForTable(tableId, provKey = "shan444", attemptOffset = 0) {
+// ZERO cross-table account collisions! An account NEVER serves 2 tables!
+function getAccountForTable(tableId, provKey = "shan444") {
   const provider = PROVIDERS[provKey] || PROVIDERS.shan444;
   const accounts = provider.accounts;
   if (!accounts || accounts.length === 0) return null;
@@ -614,17 +612,14 @@ function getAccountForTable(tableId, provKey = "shan444", attemptOffset = 0) {
   const idx = tableKeys.indexOf(String(tableId));
   const baseIdx = idx >= 0 ? idx : Math.abs(String(tableId).charCodeAt(0));
 
-  // Strict 1:1 binding: Table index maps directly to account index!
-  // Only offset when retrying or failover within the same provider
-  const storedOffset = _tableAccountOffsets.get(String(tableId)) || 0;
-  const accountIdx = (baseIdx + storedOffset + attemptOffset) % accounts.length;
-  return accounts[accountIdx];
-}
+  // 1:1 Guard: If provider does not have enough accounts for this table slot (e.g. 18th table on a 17-account provider),
+  // return null so failover automatically picks another provider that has a dedicated account for this slot!
+  if (baseIdx >= accounts.length) {
+    return null;
+  }
 
-function rotateTableAccount(tableId) {
-  const current = _tableAccountOffsets.get(String(tableId)) || 0;
-  _tableAccountOffsets.set(String(tableId), current + 1);
-  console.log(`[Smart Brain] Rotated account offset for table ${tableId} -> +${current + 1}`);
+  // Pure 1:1 Immutable Binding: Table index strictly gets Account index
+  return accounts[baseIdx];
 }
 
 // Failover State Machine & Master Observability
@@ -1413,11 +1408,18 @@ async function getWatchUrl(eventId, options = {}) {
             provKey,
             eventId,
             async () => {
-              let attemptOffset = 0;
-              let targetAcc = getAccountForTable(eventId, provKey, attemptOffset);
+              let targetAcc = getAccountForTable(eventId, provKey);
+              if (!targetAcc) {
+                console.log(
+                  `[1:1 Guard] Provider ${provider.name} has no dedicated account for table slot ${eventId}. Autonomous failover to next provider...`,
+                );
+                throw new Error(
+                  `Provider ${provider.name} has no dedicated account for table slot ${eventId}`,
+                );
+              }
               let token = await getAuthToken(provKey, false, targetAcc);
               let tokenRefreshed = false;
-              let tableSession = targetAcc?.session || _currentStickySession;
+              let tableSession = targetAcc.session || getSessionForTable(eventId);
 
               for (let attempt = 0; attempt <= maxRetries; attempt++) {
                 const startTime = Date.now();
@@ -2068,7 +2070,15 @@ async function prewarmAllTables() {
 
         // Fetch fresh stream link for this table using its dedicated account & proxy session
         console.log(`[Harvester Daemon] 🎯 Pre-warming stream ticket for table ${tableId} (${GAME_MAP[tableId]?.name})...`);
-        await getWatchUrl(tableId, { forceFresh: true });
+        const watchData = await getWatchUrl(tableId, { forceFresh: true });
+
+        // Also pre-warm the transformed player HTML into Redis so 10k clients load in < 5ms!
+        if (watchData && watchData.url) {
+          const localPort = process.env.PORT || 5050;
+          http.get(`http://127.0.0.1:${localPort}/api/stream/player/${tableId}`, (res) => {
+            res.resume();
+          }).on("error", () => {});
+        }
 
         // Gentle 2-second throttle between tables to mimic human browsing pace
         await new Promise((r) => setTimeout(r, 2000));
