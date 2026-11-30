@@ -24,6 +24,7 @@ const {
   resolveWatchLinkTtl,
   getSessionForTable,
   rotateTableSession,
+  getAccountForSports,
 } = require("./streamCore");
 
 // High-performance Persistent HTTP/HTTPS Agents for Ultra-Fast HLS Chunk Streaming
@@ -295,12 +296,14 @@ async function resolveBetfairEventId(rawId, sportId = "4") {
       ).catch(() => null);
 
       if (!res || !res.ok) {
-        const token = await getAuthToken(provKey);
+        const sportsAcc = getAccountForSports(streamId, provKey);
+        const targetSession = sportsAcc?.session || session;
+        const token = await getAuthToken(provKey, false, sportsAcc);
         res = await proxyFetch(
           `${prov.base}/api/exchange/markets/getMarketsEventList`,
           {
             method: "POST",
-            session,
+            session: targetSession,
             headers: {
               "Content-Type": "application/json",
               Authorization: `Bearer ${token}`,
@@ -391,7 +394,9 @@ async function getSportsWatchUrl(
         provKey,
         betfairId,
         async () => {
-          const token = await getAuthToken(provKey);
+          const sportsAcc = getAccountForSports(betfairId, provKey);
+          const targetSession = sportsAcc?.session || session;
+          const token = await getAuthToken(provKey, false, sportsAcc);
           const proxyUrl =
             process.env.UPSTREAM_PROXY_URL ||
             process.env.HTTPS_PROXY ||
@@ -403,7 +408,7 @@ async function getSportsWatchUrl(
               `${provider.base}/api/exchange/streaming/exchEventsWatchLink`,
               {
                 method: "POST",
-                session,
+                session: targetSession,
                 headers: {
                   "Content-Type": "application/json",
                   Authorization: `Bearer ${token}`,
@@ -451,14 +456,15 @@ async function getSportsWatchUrl(
               provKey: provKey,
               origin: provider.base,
               streamId: betfairId,
-              session,
+              session: targetSession,
+              account: sportsAcc?.user || "default",
               expiresAt: Date.now() + ttlSec * 1000,
             };
 
             await redisClient.set(cacheKey, sportsData, ttlSec);
             sportsWatchLinkCache.set(cacheKey, sportsData);
             console.log(
-              `[SportsEngine] Acquired sports watch link from ${provider.name} for ${betfairId} (Session #${session}): ${data.data.url}`,
+              `[SportsEngine] Acquired sports watch link from ${provider.name} for ${betfairId} (Session #${targetSession}, Account: ${sportsAcc?.user}): ${data.data.url}`,
             );
             return sportsData;
           }
@@ -1366,15 +1372,16 @@ router.get("/player/:eventId", async (req, res) => {
           prewarmedData,
         );
 
-        // Cache player HTML for 30s in RAM and Redis
+        // Cache player HTML in RAM and Redis matching the token expiry window
+        const sportsTtlSec = prewarmedData?.token ? Math.max(20, Math.min(Math.floor((resolveSportsTokenExpiry(prewarmedData.token) - Date.now()) / 1000), 60)) : Math.round(SPORTS_HTML_TTL / 1000);
         sportsPlayerCache.set(cacheKey, {
           html: transformedHtml,
-          expiresAt: Date.now() + SPORTS_HTML_TTL,
+          expiresAt: Date.now() + sportsTtlSec * 1000,
         });
         await redisClient.set(
           `html:sports:${eventId}`,
           transformedHtml,
-          Math.round(SPORTS_HTML_TTL / 1000),
+          sportsTtlSec,
         );
         return transformedHtml;
       } catch (err) {

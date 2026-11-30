@@ -24,6 +24,7 @@ const {
   providerManager,
   redisClient,
   CONFIG,
+  resolveWatchLinkTtl,
 } = require("./streamCore");
 
 const router = express.Router();
@@ -955,10 +956,14 @@ router.get("/player/:eventId", async (req, res) => {
   const forceFresh = false;
   recordTableTouch(eventId);
 
-  // 1. FAST PATH: Check RAM cache first (serves in 0ms)
+  // 1. FAST PATH: Check RAM cache first (serves in 0ms ONLY if watch link & token are still valid)
   if (!forceFresh) {
+    const watchCached = await redisClient.get(`watchlink:${eventId}`).catch(() => null);
+    const isWatchValid = watchCached && watchCached.url && Date.now() < ((watchCached.expiresAt || 0) - 15000);
+
     const cached = playerCache.get(`casino_${eventId}`);
     if (
+      isWatchValid &&
       cached &&
       Date.now() < cached.expiresAt &&
       cached.html &&
@@ -992,9 +997,10 @@ router.get("/player/:eventId", async (req, res) => {
     }
 
     // 2. UNIVERSAL REDIS CACHE: Shared across all PM2 workers & ALL domains (serves in 5-15ms)
-    // Once ANY table is loaded once by ANY domain or warmer, it serves from Redis instantly!
+    // Smart Expiry Detector: Only serve if watchlink ticket is still active (>15s remaining)
     const redisHtml = await redisClient.get(`html:${eventId}`);
     if (
+      isWatchValid &&
       redisHtml &&
       typeof redisHtml === "string" &&
       redisHtml.includes("cfg") &&
@@ -1002,7 +1008,7 @@ router.get("/player/:eventId", async (req, res) => {
     ) {
       playerCache.set(`casino_${eventId}`, {
         html: redisHtml,
-        expiresAt: Date.now() + CASINO_CACHE_TTL,
+        expiresAt: watchCached.expiresAt || (Date.now() + CASINO_CACHE_TTL),
       });
 
       // Fast path: Synchronize active table token if present in Redis
@@ -1167,14 +1173,16 @@ router.get("/player/:eventId", async (req, res) => {
             referer,
             session,
           );
-          // Cache valid player HTML for 15 minutes in RAM and distributed Redis
+          // Dynamic TTL matching actual watch ticket expiry (stops Redis from serving stale dead HTML)
+          const watchTtl = resolveWatchLinkTtl(watchUrl, 600);
+          const cacheTtlSec = Math.max(30, Math.min(watchTtl, 900));
           playerCache.set(`casino_${eventId}`, {
             html,
-            expiresAt: Date.now() + CASINO_CACHE_TTL,
+            expiresAt: Date.now() + cacheTtlSec * 1000,
             timestamp: Date.now(),
           });
           redisClient
-            .set(`html:${eventId}`, html, 900) // 15 Minutes in Redis - Always fresh
+            .set(`html:${eventId}`, html, cacheTtlSec)
             .catch(() => {});
         } else {
           html = buildNativePlayerHtml(

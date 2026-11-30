@@ -627,6 +627,22 @@ function rotateTableAccount(tableId) {
   console.log(`[1:1 Guard] Table ${tableId} maintains strict account slot binding.`);
 }
 
+// Dedicated Sports Account Distributor: Maps each sports match/event deterministically
+// across Nice444's pool of 19 verified accounts to prevent account overload & ban
+function getAccountForSports(eventId, provKey = "nice444") {
+  const provider = PROVIDERS[provKey] || PROVIDERS.nice444;
+  const accounts = provider.accounts;
+  if (!accounts || accounts.length === 0) return null;
+  let hash = 0;
+  const str = String(eventId || "sports1");
+  for (let i = 0; i < str.length; i++) {
+    hash = (hash << 5) - hash + str.charCodeAt(i);
+    hash |= 0;
+  }
+  const idx = Math.abs(hash) % accounts.length;
+  return accounts[idx];
+}
+
 // Failover State Machine & Master Observability
 let _activePrimaryProvider = "shan444";
 let _lastFailoverEvent = null;
@@ -2062,31 +2078,44 @@ async function prewarmAllTables() {
 
   try {
     const tableIds = Object.keys(GAME_MAP);
+    let streamProxy = null;
+    try {
+      streamProxy = require("./streamProxy");
+    } catch (_) {}
 
     for (const tableId of tableIds) {
       try {
-        const cacheKey = `watchlink:${tableId}`;
-        const cached = await redisClient.get(cacheKey);
+        // Smart Token Expiry Detector: Check if table token exists and how long it has left
+        const tokenObj = await redisClient.get(`table_token:${tableId}`).catch(() => null);
+        const htmlObj = await redisClient.get(`html:${tableId}`).catch(() => null);
 
-        // If cached and still valid for more than 2 minutes, skip (avoid unnecessary upstream hits)
-        if (cached && cached.url && cached.expiresAt && (cached.expiresAt - Date.now() > 120000)) {
+        const now = Date.now();
+        const tokenExpiresAt = Number(tokenObj?.expiresAt) || 0;
+        const remainingTokenMs = tokenExpiresAt - now;
+
+        // If table has valid HTML, valid token, and > 90 seconds remaining: SKIP! Zero provider load!
+        if (
+          htmlObj &&
+          tokenObj?.token &&
+          remainingTokenMs > 90000
+        ) {
           continue;
         }
 
-        // Fetch fresh stream link for this table using its dedicated account & proxy session
-        console.log(`[Harvester Daemon] 🎯 Pre-warming stream ticket for table ${tableId} (${GAME_MAP[tableId]?.name})...`);
-        const watchData = await getWatchUrl(tableId, { forceFresh: true });
+        // Token expired or dying in < 90s: Proactively renew in background before user hits it!
+        console.log(
+          `[Harvester Daemon] 🎯 Proactive auto-renewal for table ${tableId} (${GAME_MAP[tableId]?.name}) [Remaining: ${Math.round(remainingTokenMs / 1000)}s]...`,
+        );
 
-        // Also pre-warm the transformed player HTML into Redis so 10k clients load in < 5ms!
-        if (watchData && watchData.url) {
-          const localPort = process.env.PORT || 5050;
-          http.get(`http://127.0.0.1:${localPort}/api/stream/player/${tableId}`, (res) => {
-            res.resume();
-          }).on("error", () => {});
+        if (streamProxy && typeof streamProxy.warmCasinoTable === "function") {
+          await streamProxy.warmCasinoTable(tableId, true);
+        } else {
+          await getWatchUrl(tableId, { forceFresh: true });
         }
 
-        // Gentle 2-second throttle between tables to mimic human browsing pace
-        await new Promise((r) => setTimeout(r, 2000));
+        // Natural human browsing delay (2.5 seconds + 500ms jitter)
+        const delay = 2500 + Math.floor(Math.random() * 500);
+        await new Promise((r) => setTimeout(r, delay));
       } catch (err) {
         console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
       }
@@ -2098,11 +2127,11 @@ async function prewarmAllTables() {
   }
 }
 
-function startHarvesterDaemon(intervalMs = 60000) {
+function startHarvesterDaemon(intervalMs = 30000) {
   console.log(`[Harvester Daemon] 🚀 Autonomous Table Harvester initialized (interval: ${intervalMs / 1000}s)`);
-  // Initial run after 5 seconds to let server & Redis initialize
-  setTimeout(() => prewarmAllTables(), 5000);
-  // Recurring health check every 60s
+  // Initial run after 4 seconds to let server & Redis initialize
+  setTimeout(() => prewarmAllTables(), 4000);
+  // Recurring health check every 30s
   setInterval(() => prewarmAllTables(), intervalMs);
 }
 
@@ -2117,6 +2146,7 @@ module.exports = {
   getSessionForTable,
   rotateTableSession,
   getAccountForTable,
+  getAccountForSports,
   rotateTableAccount,
   getSportsWatchUrl,
   getLiveSportsEvents,
