@@ -516,7 +516,7 @@ async function getSportsWatchUrl(
 
 // 4. Transform Sports Player HTML for Zero-Latency Local Playback
 function transformSportsHtml(html, watchUrl, eventId, providerOrigin, session, prewarmedData = null) {
-  // Clean 3-4s Loader Spinner + Video Styling + Watermark Purge
+  // Native Clean Player Styling: Zero watermark text, pure native provider status & loader
   const sportsStyle = `
     <style>
       html, body {
@@ -533,35 +533,6 @@ function transformSportsHtml(html, watchUrl, eventId, providerOrigin, session, p
         height: 100% !important;
         object-fit: contain !important;
         background: #000 !important;
-      }
-      #status {
-        display: flex !important;
-        flex-direction: column !important;
-        align-items: center !important;
-        justify-content: center !important;
-        gap: 10px !important;
-        background: rgba(0,0,0,0.85) !important;
-        color: #cbd5e1 !important;
-        font-size: 13px !important;
-        font-weight: 500 !important;
-      }
-      #status[hidden] {
-        display: none !important;
-        opacity: 0 !important;
-        visibility: hidden !important;
-        pointer-events: none !important;
-      }
-      #status::before {
-        content: "" !important;
-        width: 28px !important;
-        height: 28px !important;
-        border: 3px solid rgba(16, 185, 129, 0.25) !important;
-        border-top-color: #10b981 !important;
-        border-radius: 50% !important;
-        animation: cstv-spin 0.8s linear infinite !important;
-      }
-      @keyframes cstv-spin {
-        to { transform: rotate(360deg); }
       }
       #wm, [id="wm"], .watermark, #watermark, #blockImg, [id="blockImg"] {
         display: none !important;
@@ -885,97 +856,41 @@ function renderProtectedDirectPlayer(betfairId, eventId, sportId = "4") {
 </html>`;
 }
 
-// 6. Native Minimalist Unavailable Screen matching original provider
+// 6. Native Screen matching original upstream provider
 function renderNoTvHtml(matchName = "") {
-  const title = String(matchName || "Live Match").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return `
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>Sports TV</title>
-      <style>
-        * { box-sizing: border-box; }
-        html, body {
-          margin: 0;
-          padding: 0;
-          width: 100%;
-          height: 100%;
-          background: #090d16;
-          color: #94a3b8;
-          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          text-align: center;
-          overflow: hidden;
-        }
-        .container {
-          max-width: 440px;
-          padding: 24px;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          gap: 12px;
-        }
-        .icon-wrap {
-          width: 48px;
-          height: 48px;
-          border-radius: 14px;
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid rgba(255, 255, 255, 0.08);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-size: 22px;
-        }
-        .badge {
-          display: inline-flex;
-          align-items: center;
-          gap: 6px;
-          font-size: 11px;
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.5px;
-          padding: 4px 10px;
-          border-radius: 9999px;
-          background: rgba(234, 179, 8, 0.12);
-          color: #facc15;
-          border: 1px solid rgba(234, 179, 8, 0.25);
-        }
-        .badge i {
-          width: 6px;
-          height: 6px;
-          border-radius: 50%;
-          background: #facc15;
-        }
-        .title {
-          font-size: 14px;
-          font-weight: 600;
-          color: #f1f5f9;
-          letter-spacing: -0.2px;
-          line-height: 1.4;
-          max-width: 380px;
-        }
-        .desc {
-          font-size: 12px;
-          color: #64748b;
-          line-height: 1.5;
-          margin: 0;
-        }
-      </style>
-    </head>
-    <body>
-      <div class="container">
-        <div class="icon-wrap">📡</div>
-        <div class="badge"><i></i> Live Odds & Match In-Play</div>
-        <div class="title">${title}</div>
-        <p class="desc">No active satellite video broadcast upstream for this event.<br>Live scoreboards, match odds & market trading are active.</p>
-      </div>
-    </body>
-    </html>
-  `;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sports TV</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #888;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      overflow: hidden;
+    }
+    #status {
+      color: #888;
+      font-size: 14px;
+      letter-spacing: 0.2px;
+    }
+  </style>
+</head>
+<body>
+  <div id="status">This stream is not live right now. Waiting…</div>
+</body>
+</html>`;
 }
 
 // -------------------------------------------------------------

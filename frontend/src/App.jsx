@@ -556,13 +556,9 @@ export default function App() {
                         <h2 className="text-sm font-semibold text-white tracking-wide">
                           {selectedSportMatch?.name || 'Select a Match to Watch Live'}
                         </h2>
-                        {selectedSportMatch?.hasTv || selectedSportMatch?.isStreaming ? (
+                        {selectedSportMatch?.inPlay ? (
                           <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                            📺 LIVE TV
-                          </span>
-                        ) : selectedSportMatch?.inPlay ? (
-                          <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                            ⚡ LIVE ODDS
+                            LIVE NOW
                           </span>
                         ) : (
                           <span className="text-[10px] uppercase font-bold px-2 py-0.5 rounded-full bg-slate-500/20 text-slate-400 border border-slate-500/30">
@@ -641,16 +637,13 @@ export default function App() {
             {/* Right 4 Cols: Live Matches List */}
             <div className="lg:col-span-4 bg-[#0e121b] border border-white/10 rounded-2xl p-4 flex flex-col gap-3 shadow-xl max-h-[640px]">
               <div className="flex items-center justify-between border-b border-white/10 pb-3">
-                <span className="text-xs font-semibold text-slate-300">Live Sports Matches</span>
-                <span className="text-[11px] text-slate-400">
-                  {filteredSports.length} total • <span className="text-emerald-400 font-semibold">{filteredSports.filter(m => m.hasTv || m.isStreaming).length} Live TV</span>
-                </span>
+                <span className="text-xs font-semibold text-slate-300">Live Matches</span>
+                <span className="text-[11px] text-slate-400">{filteredSports.length} matches</span>
               </div>
 
               <div className="overflow-y-auto pr-1 flex flex-col gap-2 scrollbar-thin">
                 {filteredSports.map(match => {
                   const isCurrent = selectedSportMatch?.id === match.id;
-                  const hasLiveTv = Boolean(match.hasTv || match.isStreaming);
                   return (
                     <div
                       key={match.id}
@@ -665,10 +658,8 @@ export default function App() {
                         <span className={`w-2 h-2 rounded-full ${
                           isCurrent 
                             ? 'bg-emerald-400 animate-pulse' 
-                            : hasLiveTv 
-                            ? 'bg-emerald-400 animate-ping'
                             : match.inPlay 
-                            ? 'bg-amber-400' 
+                            ? 'bg-emerald-500' 
                             : 'bg-slate-600'
                         }`}></span>
                         <div>
@@ -680,13 +671,11 @@ export default function App() {
                       </div>
 
                       <span className={`text-[9px] uppercase font-bold px-2 py-0.5 rounded border ${
-                        hasLiveTv
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 shadow-sm shadow-emerald-500/20 animate-pulse'
-                          : match.inPlay
-                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/30'
+                        match.inPlay
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                           : 'bg-white/5 text-slate-400 border-white/10'
                       }`}>
-                        {hasLiveTv ? '📺 LIVE TV' : match.inPlay ? '⚡ IN-PLAY' : 'UPCOMING'}
+                        {match.inPlay ? '● LIVE' : 'UPCOMING'}
                       </span>
                     </div>
                   );
