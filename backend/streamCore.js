@@ -601,10 +601,10 @@ const PROVIDERS = {
   },
 };
 
-// Strict 1:1 Binding: Deterministically map each table to a single dedicated user account
+// Strict 1:1 Binding on attempt 0: Deterministically map each table to a single dedicated user account
 // Table index 0 -> Account 0, Table index 1 -> Account 1, etc.
-// ZERO cross-table account collisions! An account NEVER serves 2 tables!
-function getAccountForTable(tableId, provKey = "shan444") {
+// When attemptOffset > 0 (only after primary account fails/blocked), deterministically pick backup account from spare slots or modulo offset!
+function getAccountForTable(tableId, provKey = "shan444", attemptOffset = 0) {
   const provider = PROVIDERS[provKey] || PROVIDERS.shan444;
   const accounts = provider.accounts;
   if (!accounts || accounts.length === 0) return null;
@@ -612,14 +612,25 @@ function getAccountForTable(tableId, provKey = "shan444") {
   const idx = tableKeys.indexOf(String(tableId));
   const baseIdx = idx >= 0 ? idx : Math.abs(String(tableId).charCodeAt(0));
 
-  // 1:1 Guard: If provider does not have enough accounts for this table slot (e.g. 18th table on a 17-account provider),
+  // 1:1 Guard on primary attempt: If provider does not have enough accounts for this table slot (e.g. 18th table on a 17-account provider),
   // return null so failover automatically picks another provider that has a dedicated account for this slot!
-  if (baseIdx >= accounts.length) {
-    return null;
+  if (attemptOffset <= 0) {
+    if (baseIdx >= accounts.length) {
+      return null;
+    }
+    return accounts[baseIdx];
   }
 
-  // Pure 1:1 Immutable Binding: Table index strictly gets Account index
-  return accounts[baseIdx];
+  // Backup attempt (primary slot failed with 401/403/viewer_ip_blocked):
+  // First use spare accounts beyond tableKeys.length if available (e.g. shan444[17], nice444[17..18]) so active tables aren't collided,
+  // otherwise step deterministically through pool.
+  if (accounts.length <= 1) return accounts[0];
+  const spareCount = Math.max(0, accounts.length - tableKeys.length);
+  if (attemptOffset <= spareCount) {
+    return accounts[tableKeys.length + (attemptOffset - 1)];
+  }
+  const shiftedIdx = (baseIdx + attemptOffset) % accounts.length;
+  return accounts[shiftedIdx];
 }
 
 function rotateTableAccount(tableId) {
@@ -1429,7 +1440,8 @@ async function getWatchUrl(eventId, options = {}) {
             provKey,
             eventId,
             async () => {
-              let targetAcc = getAccountForTable(eventId, provKey);
+              let attemptOffset = 0;
+              let targetAcc = getAccountForTable(eventId, provKey, attemptOffset);
               if (!targetAcc) {
                 console.log(
                   `[1:1 Guard] Provider ${provider.name} has no dedicated account for table slot ${eventId}. Autonomous failover to next provider...`,
@@ -1532,9 +1544,16 @@ async function getWatchUrl(eventId, options = {}) {
                       expiresAt: Date.now() + ttlSec * 1000,
                     };
 
-                    // Cache in Redis (shared across PM2 workers) and RAM
+                    // Cache in Redis (shared across PM2 workers) and RAM, then broadcast via Pub/Sub Tree
                     await redisClient.set(cacheKey, watchData, ttlSec);
                     watchLinkCache.set(eventId, watchData);
+                    redisClient
+                      .publish("casino:table_update", {
+                        type: "watchlink",
+                        eventId,
+                        watchData,
+                      })
+                      .catch(() => {});
 
                     logAudit({
                       provider: provider.name,
@@ -2065,16 +2084,36 @@ async function invalidateWatchUrl(eventId) {
   await redisClient.del(cacheKey).catch(() => {});
 }
 
+// Pub/Sub WatchLink Tree Sync: Keep all workers' watchLinkCache synced in <1ms without polling
+try {
+  redisClient.subscribe("casino:table_update", (msg) => {
+    if (msg && msg.type === "watchlink" && msg.eventId && msg.watchData) {
+      watchLinkCache.set(String(msg.eventId), msg.watchData);
+    }
+  });
+  redisClient.subscribe("casino:evict", (msg) => {
+    const eid = typeof msg === "string" ? msg : msg?.eventId;
+    if (eid) watchLinkCache.delete(String(eid));
+  });
+} catch (_) {}
+
 // ============================================================================
 // Enterprise Autonomous Background Harvester & Pre-Warming Daemon
 // Keeps all 17 tables pre-warmed & active in Redis 24/7 with zero end-user latency.
-// Each table strictly bound to its own 1:1 account and sticky residential IP.
+// Decouples lightweight /ping token renewal from WatchLink/HTML renewal to stop proxy storms.
 // ============================================================================
 let _harvesterRunning = false;
 
 async function prewarmAllTables() {
   if (_harvesterRunning) return;
   _harvesterRunning = true;
+
+  const lockKey = "cron:casino_harvester";
+  const acquired = await redisClient.acquireLock(lockKey, 25).catch(() => true);
+  if (!acquired) {
+    _harvesterRunning = false;
+    return;
+  }
 
   try {
     const tableIds = Object.keys(GAME_MAP);
@@ -2083,38 +2122,76 @@ async function prewarmAllTables() {
       streamProxy = require("./streamProxy");
     } catch (_) {}
 
-    for (const tableId of tableIds) {
-      try {
-        // Smart Token Expiry Detector: Check if table token exists and how long it has left
-        const tokenObj = await redisClient.get(`table_token:${tableId}`).catch(() => null);
-        const htmlObj = await redisClient.get(`html:${tableId}`).catch(() => null);
+    // Prioritize tables that have active viewers right now so live streams never wait
+    const prioritizedIds = [...tableIds];
+    if (streamProxy && typeof streamProxy.isTableActive === "function") {
+      const activeSet = new Set();
+      await Promise.all(
+        tableIds.map(async (id) => {
+          if (await streamProxy.isTableActive(id).catch(() => false)) {
+            activeSet.add(id);
+          }
+        }),
+      );
+      prioritizedIds.sort((a, b) => (activeSet.has(b) ? 1 : 0) - (activeSet.has(a) ? 1 : 0));
+    }
 
+    for (const tableId of prioritizedIds) {
+      try {
         const now = Date.now();
+        const [watchData, htmlObj, tokenObj] = await Promise.all([
+          redisClient.get(`watchlink:${tableId}`).catch(() => null),
+          redisClient.get(`html:${tableId}`).catch(() => null),
+          redisClient.get(`table_token:${tableId}`).catch(() => null),
+        ]);
+
+        const watchRemainingMs = Number(watchData?.expiresAt || 0) - now;
+        const watchHealthy = Boolean(watchData && watchData.url && watchRemainingMs > 60000);
+        const htmlHealthy = Boolean(
+          htmlObj &&
+            typeof htmlObj === "string" &&
+            htmlObj.includes("cfg") &&
+            !htmlObj.includes("Access blocked"),
+        );
+
         const tokenExpiresAt = Number(tokenObj?.expiresAt) || 0;
         const remainingTokenMs = tokenExpiresAt - now;
+        const tokenTotalMs = Math.max(45000, Number(tokenObj?.ttlMs) || 60000);
+        // Dynamic renewal threshold (~35% of actual token life, capped at 25s) prevents endless 30s re-warming loops!
+        const renewThresholdMs = Math.min(25000, Math.floor(tokenTotalMs * 0.35));
 
-        // If table has valid HTML, valid token, and > 90 seconds remaining: SKIP! Zero provider load!
-        if (
-          htmlObj &&
-          tokenObj?.token &&
-          remainingTokenMs > 90000
-        ) {
+        if (watchHealthy && htmlHealthy && tokenObj?.token && remainingTokenMs > renewThresholdMs) {
           continue;
         }
 
-        // Token expired or dying in < 90s: Proactively renew in background before user hits it!
+        if (
+          watchHealthy &&
+          htmlHealthy &&
+          streamProxy &&
+          typeof streamProxy.renewTableTokenOnly === "function"
+        ) {
+          // Fast path: WatchLink + HTML are healthy; ONLY renew play token via lightweight 2-step /ping!
+          console.log(
+            `[Harvester Daemon] 🔑 Lightweight token renewal for ${tableId} (${GAME_MAP[tableId]?.name}) [Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]`,
+          );
+          await streamProxy.renewTableTokenOnly(tableId);
+          await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 400)));
+          continue;
+        }
+
+        // Full warm only when WatchLink or HTML is genuinely missing/expiring (<60s)
         console.log(
-          `[Harvester Daemon] 🎯 Proactive auto-renewal for table ${tableId} (${GAME_MAP[tableId]?.name}) [Remaining: ${Math.round(remainingTokenMs / 1000)}s]...`,
+          `[Harvester Daemon] 🎯 Pre-warming table ${tableId} (${GAME_MAP[tableId]?.name}) [Watch left: ${Math.max(0, Math.round(watchRemainingMs / 1000))}s, Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]...`,
         );
 
         if (streamProxy && typeof streamProxy.warmCasinoTable === "function") {
-          await streamProxy.warmCasinoTable(tableId, true);
+          await streamProxy.warmCasinoTable(tableId, false);
         } else {
-          await getWatchUrl(tableId, { forceFresh: true });
+          await getWatchUrl(tableId, { forceFresh: false });
         }
 
-        // Natural human browsing delay (2.5 seconds + 500ms jitter)
-        const delay = 2500 + Math.floor(Math.random() * 500);
+        // Natural human browsing delay (2.0s + 500ms jitter)
+        const delay = 2000 + Math.floor(Math.random() * 500);
         await new Promise((r) => setTimeout(r, delay));
       } catch (err) {
         console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
@@ -2124,6 +2201,7 @@ async function prewarmAllTables() {
     console.error("[Harvester Daemon] Execution error:", err.message);
   } finally {
     _harvesterRunning = false;
+    await redisClient.releaseLock(lockKey).catch(() => {});
   }
 }
 

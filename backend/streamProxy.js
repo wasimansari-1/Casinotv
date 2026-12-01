@@ -1,6 +1,8 @@
 const dns = require("dns");
 dns.setDefaultResultOrder("ipv4first");
 
+const fs = require("fs");
+const path = require("path");
 const https = require("https");
 const express = require("express");
 const cors = require("cors");
@@ -121,13 +123,54 @@ async function fetchFullTsSegment(targetUrl) {
   return task;
 }
 
+// Deterministic asset version so browsers across ALL domains cache player.js cleanly (0ms reload!)
+let PLAYER_JS_VERSION = "v2";
+try {
+  const st = fs.statSync(path.join(__dirname, "player.js"));
+  PLAYER_JS_VERSION = String(Math.floor(st.mtimeMs || Date.now()));
+} catch (_) {}
+
 // Memory cache for modified player HTML (TTL 1 Hour in RAM, 2 Hours in Redis) to ensure 100% instant responses
 const CASINO_CACHE_TTL = 3600 * 1000;
 const playerCache = new Map();
 const inFlightPlayers = new Map();
 const inFlightPings = new Map();
 const pingCache = new Map();
-const tableTokenCache = new Map(); // eventId -> { token, wsUrl, streamId, expiresAt }
+const tableTokenCache = new Map(); // eventId -> { token, wsUrl, streamId, expiresAt, ttlMs }
+
+// Redis Pub/Sub Tree Sync ("Ped ki Daal -> Patte"):
+// Hydrates every worker/edge node's local RAM in <1ms whenever any table HTML or token updates.
+let _casinoPubSubBound = false;
+function bindCasinoTreePubSub() {
+  if (_casinoPubSubBound) return;
+  _casinoPubSubBound = true;
+  try {
+    redisClient.subscribe("casino:table_update", (msg) => {
+      if (!msg || !msg.eventId) return;
+      const eid = String(msg.eventId);
+      if (msg.html && typeof msg.html === "string" && msg.html.includes("cfg")) {
+        playerCache.set(`casino_${eid}`, {
+          html: msg.html,
+          expiresAt: Date.now() + CASINO_CACHE_TTL,
+          timestamp: Date.now(),
+        });
+      }
+      if (msg.tokenPayload && msg.tokenPayload.token) {
+        tableTokenCache.set(eid, msg.tokenPayload);
+      }
+    });
+    redisClient.subscribe("casino:evict", (msg) => {
+      const eid = String(typeof msg === "string" ? msg : msg?.eventId || "").trim();
+      if (!eid) return;
+      playerCache.delete(`casino_${eid}`);
+      tableTokenCache.delete(eid);
+      inFlightPlayers.delete(eid);
+    });
+  } catch (err) {
+    console.warn("[Casino Tree Pub/Sub] Notice:", err.message);
+  }
+}
+bindCasinoTreePubSub();
 
 // Active Table Tracker: Tracks real viewer touch events per table to avoid blind batch warming
 const _activeTableTouches = new Map(); // eventId -> lastTouchTimestamp
@@ -226,6 +269,138 @@ function injectLiveTokenIntoHtml(html, eventId) {
   );
 }
 
+// Safe 2-Step Platin Handshake (Matches real browser behavior: never mixes init:true + token:true to avoid 403/viewer_ip_blocked)
+async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session, sid }) {
+  if (!targetUrl) return null;
+  const origin = new URL(targetUrl).origin;
+  const doPost = async (bodyObj) => {
+    const body = JSON.stringify(bodyObj);
+    const headers = {
+      "Content-Type": "application/json",
+      Origin: origin,
+      Referer: watchUrl || providerOrigin,
+      "User-Agent": UA,
+      ...MOBILE_HEADERS,
+      Accept: "*/*",
+      "Sec-Fetch-Dest": "empty",
+      "Sec-Fetch-Mode": "cors",
+      "Sec-Fetch-Site": "same-origin",
+    };
+    const res = session
+      ? await proxyFetch(targetUrl, { method: "POST", session, headers, body, timeout: 6000 }).catch(() => null)
+      : await directFetch(targetUrl, { method: "POST", headers, body, timeout: 4000 }).catch(() => null);
+    if (!res || !res.ok) return null;
+    return res.json().catch(() => null);
+  };
+
+  // Step 1: init handshake
+  let pingData = await doPost({
+    sid,
+    mode: "connecting",
+    init: true,
+    page: providerOrigin,
+    tz: "Asia/Kolkata",
+    tzo: 330,
+  });
+  if (!pingData || pingData.stop) return pingData;
+
+  // Step 2: request token cleanly if Step 1 did not already include it
+  if (!pingData.token) {
+    const step2 = await doPost({
+      sid,
+      mode: "connecting",
+      init: false,
+      token: true,
+      page: providerOrigin,
+      tz: "Asia/Kolkata",
+      tzo: 330,
+    });
+    if (step2 && step2.token) {
+      pingData = { ...pingData, ...step2 };
+    }
+  }
+  return pingData;
+}
+
+// Lightweight Token-Only Renewal: Renews play token via /ping WITHOUT re-fetching WatchLink or HTML
+async function renewTableTokenOnly(eventId) {
+  const lockKey = `token_renew:${eventId}`;
+  const acquired = await redisClient.acquireLock(lockKey, 15).catch(() => true);
+  if (!acquired) return false;
+
+  try {
+    const watchData = await redisClient.get(`watchlink:${eventId}`).catch(() => null);
+    let html = playerCache.get(`casino_${eventId}`)?.html || (await redisClient.get(`html:${eventId}`).catch(() => null));
+    if (!watchData || !watchData.url || !html || typeof html !== "string" || !html.includes("cfg")) {
+      return warmCasinoTable(eventId, false);
+    }
+
+    const cfgMatch = html.match(/<script type="application\/json" id="cfg">([^<]+)<\/script>/);
+    if (!cfgMatch) return warmCasinoTable(eventId, false);
+
+    const cfg = JSON.parse(cfgMatch[1]);
+    const targetUrl = cfg.pingUrl && cfg.pingUrl.includes("target=")
+      ? decodeURIComponent(new URL(cfg.pingUrl, "http://localhost").searchParams.get("target") || "")
+      : cfg.pingUrl;
+    if (!targetUrl) return false;
+
+    const providerOrigin = watchData.origin
+      ? watchData.origin.endsWith("/") ? watchData.origin : `${watchData.origin}/`
+      : "https://nice444.com/";
+
+    const pingData = await performTwoStepPing({
+      targetUrl,
+      watchUrl: watchData.url,
+      providerOrigin,
+      session: watchData.session || null,
+      sid: cfg.sid,
+    });
+
+    if (!pingData || pingData.stop || !pingData.token || !pingData.wsUrl) {
+      if (pingData && pingData.stop) {
+        console.warn(`[Token Sentinel] Upstream returned stop for ${eventId}, refreshing full table cleanly...`);
+        return warmCasinoTable(eventId, true);
+      }
+      return false;
+    }
+
+    const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
+    const expMs = resolveTokenExpiry(pingData.token);
+    const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
+    const tokenPayload = {
+      token: pingData.token,
+      wsUrl: proxiedWs,
+      streamId: pingData.streamId || (GAME_MAP[eventId] && GAME_MAP[eventId].streamId) || "GAME10",
+      expiresAt: expMs,
+      ttlMs: tokenTtlSec * 1000,
+    };
+
+    tableTokenCache.set(eventId, tokenPayload);
+    await redisClient.set(`table_token:${eventId}`, tokenPayload, tokenTtlSec).catch(() => {});
+    pingCache.set(targetUrl, { data: { ...pingData, wsUrl: proxiedWs }, timestamp: Date.now() });
+
+    cfg.token = pingData.token;
+    cfg.wsUrl = proxiedWs;
+    html = html.replace(
+      /<script type="application\/json" id="cfg">[^<]+<\/script>/,
+      `<script type="application/json" id="cfg">${JSON.stringify(cfg)}</script>`,
+    );
+    playerCache.set(`casino_${eventId}`, {
+      html,
+      expiresAt: Date.now() + CASINO_CACHE_TTL,
+      timestamp: Date.now(),
+    });
+    await redisClient.set(`html:${eventId}`, html, 1800).catch(() => {});
+    redisClient.publish("casino:table_update", { eventId, html, tokenPayload }).catch(() => {});
+    return true;
+  } catch (err) {
+    console.warn(`[Token Sentinel] Renewal warning for ${eventId}:`, err.message);
+    return false;
+  } finally {
+    await redisClient.releaseLock(lockKey).catch(() => {});
+  }
+}
+
 // Helper: Pre-warm or force-fetch a single casino table in memory/Redis with distributed lock
 async function warmCasinoTable(eventId, forceFresh = false) {
   // Coordinate across PM2 cluster: only 1 worker warms this table at a time
@@ -236,11 +411,13 @@ async function warmCasinoTable(eventId, forceFresh = false) {
   }
 
   try {
-    // 1. FAST PATH: Check if we already have valid HTML and an ACTIVE VALID token (0 proxy calls!)
-    // Once ANY domain or warmer loads a table, it remains 100% active in Redis as long as the token is valid
+    // 1. FAST PATH: Check if we already have valid WatchLink, valid HTML, and an ACTIVE token (0 proxy calls!)
     if (!forceFresh) {
-      let existingHtml = await redisClient.get(`html:${eventId}`);
+      const watchCached = await redisClient.get(`watchlink:${eventId}`).catch(() => null);
+      const isWatchHealthy = watchCached && watchCached.url && Date.now() < (Number(watchCached.expiresAt || 0) - 45000);
+      let existingHtml = playerCache.get(`casino_${eventId}`)?.html || (await redisClient.get(`html:${eventId}`).catch(() => null));
       if (
+        isWatchHealthy &&
         existingHtml &&
         typeof existingHtml === "string" &&
         existingHtml.includes("cfg") &&
@@ -258,11 +435,13 @@ async function warmCasinoTable(eventId, forceFresh = false) {
           });
           return true;
         }
+        // WatchLink & HTML are healthy, only token expired -> run fast token-only renewal!
+        return await renewTableTokenOnly(eventId);
       }
     }
 
-    // 2. FRESH TICKET FETCH: On user demand or when ticket actually expires
-    const watchData = await getWatchUrl(eventId, { forceFresh: true });
+    // 2. FRESH TICKET FETCH: On user demand or when WatchLink actually expired
+    const watchData = await getWatchUrl(eventId, { forceFresh });
     const watchUrl = typeof watchData === "string" ? watchData : watchData.url;
     const providerOrigin = watchData.origin
       ? watchData.origin.endsWith("/")
@@ -342,13 +521,13 @@ async function warmCasinoTable(eventId, forceFresh = false) {
         expiresAt: Date.now() + CASINO_CACHE_TTL,
         timestamp: Date.now(),
       });
-      // 15 Minutes in Redis - Fresh session active and ready
-      await redisClient.set(`html:${eventId}`, html, 900).catch(() => {});
+      await redisClient.set(`html:${eventId}`, html, 1800).catch(() => {});
       console.log(
-        `[Stream Warmer] Pre-warmed & cached table ${eventId} in memory/Redis (TTL: 15m)`,
+        `[Stream Warmer] Pre-warmed & cached table ${eventId} in memory/Redis (TTL: 30m)`,
       );
 
-      // Pre-warm ping handshake to acquire and cache the valid JWT token in tableTokenCache!
+      // Safe 2-step pre-warm ping handshake to acquire and cache valid JWT token
+      let syncedTokenPayload = null;
       const cfgMatch = html.match(
         /<script type="application\/json" id="cfg">([^<]+)<\/script>/,
       );
@@ -363,97 +542,67 @@ async function warmCasinoTable(eventId, forceFresh = false) {
               )
             : cfg.pingUrl;
           if (targetUrl) {
-            let pingRes = null;
-            const pingBody = JSON.stringify({
+            const pingData = await performTwoStepPing({
+              targetUrl,
+              watchUrl,
+              providerOrigin,
+              session,
               sid: cfg.sid,
-              mode: "connecting",
-              init: true,
-              token: true,
-              page: providerOrigin,
-              tz: "Asia/Kolkata",
-              tzo: 330,
             });
+            if (pingData && pingData.token && pingData.wsUrl) {
+              const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
+              const expMs = resolveTokenExpiry(pingData.token);
+              const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
+              syncedTokenPayload = {
+                token: pingData.token,
+                wsUrl: proxiedWs,
+                streamId:
+                  pingData.streamId ||
+                  (GAME_MAP[eventId] && GAME_MAP[eventId].streamId) ||
+                  "GAME10",
+                expiresAt: expMs,
+                ttlMs: tokenTtlSec * 1000,
+              };
+              tableTokenCache.set(eventId, syncedTokenPayload);
+              await redisClient
+                .set(`table_token:${eventId}`, syncedTokenPayload, tokenTtlSec)
+                .catch(() => {});
+              pingCache.set(targetUrl, {
+                data: { ...pingData, wsUrl: proxiedWs },
+                timestamp: Date.now(),
+              });
 
-            // Perform CDN ping handshake via matching session so IP matches
-            if (session) {
-              pingRes = await proxyFetch(targetUrl, {
-                method: "POST",
-                session: session,
-                headers: {
-                  "Content-Type": "application/json",
-                  Origin: new URL(targetUrl).origin,
-                  Referer: watchUrl,
-                  "User-Agent": UA,
-                  Accept: "*/*",
-                  "Sec-Fetch-Dest": "empty",
-                  "Sec-Fetch-Mode": "cors",
-                  "Sec-Fetch-Site": "same-origin",
-                },
-                body: pingBody,
-                timeout: 6000,
-              }).catch(() => null);
-            } else {
-              pingRes = await directFetch(targetUrl, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  Origin: new URL(targetUrl).origin,
-                  Referer: watchUrl,
-                  "User-Agent": UA,
-                  Accept: "*/*",
-                },
-                body: pingBody,
-                timeout: 4000,
-              }).catch(() => null);
-            }
-            if (pingRes) {
-              const pingData = await pingRes.json().catch(() => null);
-              if (pingData && pingData.token && pingData.wsUrl) {
-                const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
-                const expMs = resolveTokenExpiry(pingData.token);
-                const tokenPayload = {
-                  token: pingData.token,
-                  wsUrl: proxiedWs,
-                  streamId:
-                    pingData.streamId ||
-                    (GAME_MAP[eventId] && GAME_MAP[eventId].streamId) ||
-                    "GAME10",
-                  expiresAt: expMs,
-                };
-                tableTokenCache.set(eventId, tokenPayload);
-                const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
-                await redisClient
-                  .set(`table_token:${eventId}`, tokenPayload, tokenTtlSec)
-                  .catch(() => {});
-                pingCache.set(targetUrl, {
-                  data: { ...pingData, wsUrl: proxiedWs },
-                  timestamp: Date.now(),
-                });
+              cfg.token = pingData.token;
+              cfg.wsUrl = proxiedWs;
+              html = html.replace(
+                /<script type="application\/json" id="cfg">[^<]+<\/script>/,
+                `<script type="application/json" id="cfg">${JSON.stringify(cfg)}</script>`,
+              );
+              playerCache.set(`casino_${eventId}`, {
+                html,
+                expiresAt: Date.now() + CASINO_CACHE_TTL,
+                timestamp: Date.now(),
+              });
+              await redisClient
+                .set(`html:${eventId}`, html, 1800)
+                .catch(() => {});
 
-                // Update caches with modified HTML
-                cfg.token = pingData.token;
-                cfg.wsUrl = proxiedWs;
-                html = html.replace(
-                  /<script type="application\/json" id="cfg">[^<]+<\/script>/,
-                  `<script type="application/json" id="cfg">${JSON.stringify(cfg)}</script>`,
-                );
-                playerCache.set(`casino_${eventId}`, {
-                  html,
-                  expiresAt: Date.now() + CASINO_CACHE_TTL,
-                  timestamp: Date.now(),
-                });
-                await redisClient
-                  .set(`html:${eventId}`, html, 1800)
-                  .catch(() => {});
-
-                console.log(
-                  `[Stream Warmer] Pre-warmed valid token & handshake for table ${eventId} (${tokenPayload.streamId}) in RAM & Redis (Valid for ${tokenTtlSec}s)`,
-                );
-              }
+              console.log(
+                `[Stream Warmer] Pre-warmed valid token & handshake for table ${eventId} (${syncedTokenPayload.streamId}) in RAM & Redis (Valid for ${tokenTtlSec}s)`,
+              );
             }
           }
         } catch (_) {}
       }
+
+      // Broadcast warmed state across entire Pub/Sub cluster tree in <1ms
+      redisClient
+        .publish("casino:table_update", {
+          eventId,
+          html,
+          tokenPayload: syncedTokenPayload,
+        })
+        .catch(() => {});
 
       return true;
     }
@@ -732,7 +881,7 @@ function buildNativePlayerHtml(
     </div>
   </div>
   <script type="application/json" id="cfg">${JSON.stringify(cfgPayload)}</script>
-  <script src="/api/stream/player-assets/player.js?ts=${Date.now()}"></script>
+  <script src="/api/stream/player-assets/player.js?v=${PLAYER_JS_VERSION}"></script>
   <script>
     (function() {
       var allowed = ${allowedOriginsJson};
@@ -864,12 +1013,11 @@ function transformPlayerHtml(
     }
   }
 
-  // 3. Rewrite static asset paths with specific script matching
-  const ts = Date.now();
+  // 3. Rewrite static asset paths with deterministic version (cached across ALL domains!)
   if (isSports) {
     html = html.replace(
       /src=["'](?:https?:\/\/[^/]+)?\/player\/player\.js[^"']*["']/g,
-      `src="/api/stream/player-assets/sports-player.js?ts=${ts}"`,
+      `src="/api/stream/player-assets/sports-player.js?v=${PLAYER_JS_VERSION}"`,
     );
   } else {
     html = html.replace(
@@ -878,7 +1026,7 @@ function transformPlayerHtml(
     );
     html = html.replace(
       /src=["'](?:https?:\/\/[^/]+)?\/player\/player\.js[^"']*["']/g,
-      `src="/api/stream/player-assets/player.js?ts=${ts}"`,
+      `src="/api/stream/player-assets/player.js?v=${PLAYER_JS_VERSION}"`,
     );
     html = html.replace(
       /background:\s*url\(['"]?\/player\/loader\.gif[^'"]*['"]?\)/g,
@@ -956,34 +1104,49 @@ router.get("/player/:eventId", async (req, res) => {
   const forceFresh = false;
   recordTableTouch(eventId);
 
-  // 1. FAST PATH: Check RAM cache first (serves in 0ms ONLY if watch link & token are still valid)
+  // Helper: sync token into RAM from Redis if missing locally
+  const syncLiveToken = async () => {
+    let tokenObj = tableTokenCache.get(eventId);
+    if (!isTokenValid(tokenObj)) {
+      const redisToken = await redisClient.get(`table_token:${eventId}`).catch(() => null);
+      if (isTokenValid(redisToken)) {
+        tokenObj = redisToken;
+        tableTokenCache.set(eventId, tokenObj);
+      } else {
+        tableTokenCache.delete(eventId);
+        tokenObj = null;
+      }
+    }
+    return tokenObj;
+  };
+
+  // Helper: non-blocking stale-while-revalidate trigger so viewers NEVER wait 15s when HTML exists
+  const triggerBackgroundRevalidate = (isWatchValid, tokenObj) => {
+    if (!isWatchValid) {
+      warmCasinoTable(eventId, false).catch(() => {});
+      return;
+    }
+    const tokenLeftMs = (Number(tokenObj?.expiresAt) || 0) - Date.now();
+    if (!tokenObj || tokenLeftMs < 25000) {
+      renewTableTokenOnly(eventId).catch(() => {});
+    }
+  };
+
+  // 1. FAST PATH: Check RAM cache first (0ms across ALL domains; stale-while-revalidate if watch/token near expiry!)
   if (!forceFresh) {
     const watchCached = await redisClient.get(`watchlink:${eventId}`).catch(() => null);
-    const isWatchValid = watchCached && watchCached.url && Date.now() < ((watchCached.expiresAt || 0) - 15000);
+    const isWatchValid = watchCached && watchCached.url && Date.now() < ((watchCached.expiresAt || 0) - 45000);
 
     const cached = playerCache.get(`casino_${eventId}`);
     if (
-      isWatchValid &&
       cached &&
       Date.now() < cached.expiresAt &&
       cached.html &&
       !cached.html.includes("Access blocked") &&
       cached.html.includes("cfg")
     ) {
-      // Fast path: Synchronize active table token if present in Redis
-      let tokenObj = tableTokenCache.get(eventId);
-      if (!isTokenValid(tokenObj)) {
-        const redisToken = await redisClient
-          .get(`table_token:${eventId}`)
-          .catch(() => null);
-        if (isTokenValid(redisToken)) {
-          tokenObj = redisToken;
-          tableTokenCache.set(eventId, tokenObj);
-        } else {
-          tableTokenCache.delete(eventId);
-          tokenObj = null;
-        }
-      }
+      const tokenObj = await syncLiveToken();
+      triggerBackgroundRevalidate(isWatchValid, tokenObj);
       const finalHtml = injectLiveTokenIntoHtml(cached.html, eventId);
 
       res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -997,10 +1160,8 @@ router.get("/player/:eventId", async (req, res) => {
     }
 
     // 2. UNIVERSAL REDIS CACHE: Shared across all PM2 workers & ALL domains (serves in 5-15ms)
-    // Smart Expiry Detector: Only serve if watchlink ticket is still active (>15s remaining)
     const redisHtml = await redisClient.get(`html:${eventId}`);
     if (
-      isWatchValid &&
       redisHtml &&
       typeof redisHtml === "string" &&
       redisHtml.includes("cfg") &&
@@ -1008,25 +1169,12 @@ router.get("/player/:eventId", async (req, res) => {
     ) {
       playerCache.set(`casino_${eventId}`, {
         html: redisHtml,
-        expiresAt: watchCached.expiresAt || (Date.now() + CASINO_CACHE_TTL),
+        expiresAt: Math.max(Date.now() + 300000, watchCached?.expiresAt || (Date.now() + CASINO_CACHE_TTL)),
+        timestamp: Date.now(),
       });
 
-      // Fast path: Synchronize active table token if present in Redis
-      let tokenObj = tableTokenCache.get(eventId);
-      if (!isTokenValid(tokenObj)) {
-        const redisToken = await redisClient
-          .get(`table_token:${eventId}`)
-          .catch(() => null);
-        if (isTokenValid(redisToken)) {
-          tokenObj = redisToken;
-          tableTokenCache.set(eventId, tokenObj);
-        } else {
-          tableTokenCache.delete(eventId);
-          tokenObj = null;
-        }
-      }
-
-      // Pure Redis-First Serving: Never block or hammer upstream if HTML is already cached!
+      const tokenObj = await syncLiveToken();
+      triggerBackgroundRevalidate(isWatchValid, tokenObj);
       const finalHtml = injectLiveTokenIntoHtml(redisHtml, eventId);
 
       res.setHeader("Content-Type", "text/html; charset=utf-8");
@@ -1043,7 +1191,7 @@ router.get("/player/:eventId", async (req, res) => {
   // 3. CLUSTER-WIDE SINGLE-FLIGHT MUTEX ON COLD START:
   // If Table X is not in Redis, ensure only 1 PM2 worker across the entire server fetches it!
   // All other concurrent requests across all 1,000 domains wait on the distributed lock
-  // and then receive the freshly cached HTML directly from Redis in 0ms!
+  // and then receive the freshly cached HTML + live token directly from Redis in 0ms!
   const clusterLockKey = `lock:fetch_table:${eventId}`;
   const acquiredLock = await redisClient.acquireLock(clusterLockKey, 20);
 
@@ -1058,9 +1206,11 @@ router.get("/player/:eventId", async (req, res) => {
         redisHtmlAfterWait.includes("cfg") &&
         !redisHtmlAfterWait.includes("Access blocked")
       ) {
+        await syncLiveToken();
         playerCache.set(`casino_${eventId}`, {
           html: redisHtmlAfterWait,
           expiresAt: Date.now() + CASINO_CACHE_TTL,
+          timestamp: Date.now(),
         });
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -1194,9 +1344,11 @@ router.get("/player/:eventId", async (req, res) => {
           );
         }
 
-        // Skip server-side pre-warm ping (sending init+token together triggers Platin 403 / viewer_ip_blocked);
-        // Let the real browser player.js execute its native 2-step ping through /proxy-ping!
-        const cfgMatch = null;
+        // Safe 2-step pre-warm ping under single-flight lock so even the very first viewer gets an instant play token
+        let syncedTokenPayload = null;
+        const cfgMatch = hasUpstreamCfg
+          ? html.match(/<script type="application\/json" id="cfg">([^<]+)<\/script>/)
+          : null;
         if (cfgMatch) {
           try {
             const cfg = JSON.parse(cfgMatch[1]);
@@ -1208,40 +1360,19 @@ router.get("/player/:eventId", async (req, res) => {
                 )
               : cfg.pingUrl;
             if (targetUrl) {
-              const pingBody = JSON.stringify({
+              const data = await performTwoStepPing({
+                targetUrl,
+                watchUrl,
+                providerOrigin: referer,
+                session,
                 sid: cfg.sid,
-                mode: "connecting",
-                init: true,
-                token: true,
-                page: referer,
-                tz: "Asia/Kolkata",
-                tzo: 330,
               });
-
-              // Pre-warm ping handshake via matching proxy session to acquire active token
-              let data = await proxyFetch(targetUrl, {
-                method: "POST",
-                session: session,
-                headers: {
-                  "Content-Type": "application/json",
-                  Origin: new URL(targetUrl).origin,
-                  Referer: watchUrl,
-                  "User-Agent": UA,
-                  Accept: "*/*",
-                  "Sec-Fetch-Dest": "empty",
-                  "Sec-Fetch-Mode": "cors",
-                  "Sec-Fetch-Site": "same-origin",
-                },
-                body: pingBody,
-                timeout: 6000,
-              })
-                .then(async (r) => (r.ok ? r.json() : null))
-                .catch(() => null);
 
               if (data && data.token && data.wsUrl) {
                 const proxiedWs = getProxiedWsUrl(data.wsUrl);
                 const expMs = resolveTokenExpiry(data.token);
-                const tokenPayload = {
+                const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
+                syncedTokenPayload = {
                   token: data.token,
                   wsUrl: proxiedWs,
                   streamId:
@@ -1249,11 +1380,11 @@ router.get("/player/:eventId", async (req, res) => {
                     (GAME_MAP[eventId] && GAME_MAP[eventId].streamId) ||
                     "GAME10",
                   expiresAt: expMs,
+                  ttlMs: tokenTtlSec * 1000,
                 };
-                tableTokenCache.set(eventId, tokenPayload);
-                const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
+                tableTokenCache.set(eventId, syncedTokenPayload);
                 redisClient
-                  .set(`table_token:${eventId}`, tokenPayload, tokenTtlSec)
+                  .set(`table_token:${eventId}`, syncedTokenPayload, tokenTtlSec)
                   .catch(() => {});
                 pingCache.set(targetUrl, {
                   data: { ...data, wsUrl: proxiedWs },
@@ -1278,6 +1409,16 @@ router.get("/player/:eventId", async (req, res) => {
               }
             }
           } catch (_) {}
+        }
+
+        if (hasUpstreamCfg) {
+          redisClient
+            .publish("casino:table_update", {
+              eventId,
+              html,
+              tokenPayload: syncedTokenPayload,
+            })
+            .catch(() => {});
         }
 
         return html;
@@ -1459,9 +1600,6 @@ router.get("/sports/player/:eventId", async (req, res) => {
   }
 });
 
-const fs = require("fs");
-const path = require("path");
-
 let _cachedPatchedPlayerJs = null;
 function getPatchedPlayerJs() {
   if (_cachedPatchedPlayerJs) return _cachedPatchedPlayerJs;
@@ -1558,7 +1696,8 @@ router.get("/player-assets/player.js", (req, res) => {
   try {
     const text = getPatchedPlayerJs();
     res.setHeader("Content-Type", "application/javascript; charset=utf-8");
-    res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    // Versioned via ?v=PLAYER_JS_VERSION: cache cleanly across ALL domains for instant 0ms loads
+    res.setHeader("Cache-Control", "public, max-age=3600");
     res.setHeader("Access-Control-Allow-Origin", "*");
     return res.send(text);
   } catch (err) {
@@ -1687,10 +1826,11 @@ router.post("/evict", express.json(), async (req, res) => {
     tableTokenCache.delete(eventId);
     inFlightPlayers.delete(eventId);
 
-    // 2. Evict from distributed Redis cache
+    // 2. Evict from distributed Redis cache & notify all workers/edges via Pub/Sub Tree
     await redisClient.del(`html:${eventId}`).catch(() => {});
     await redisClient.del(`table_token:${eventId}`).catch(() => {});
     await redisClient.del(`watchlink:${eventId}`).catch(() => {});
+    redisClient.publish("casino:evict", { eventId, reason }).catch(() => {});
 
     // 3. Invalidate watch URL in streamCore and trip rotation
     await invalidateWatchUrl(eventId).catch(() => {});
@@ -1877,49 +2017,59 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
         : null;
       const isPlatin = targetUrl.includes("livecdnplatin.com");
 
-      let upstreamRes = null;
-      if (proxyUrl || isPlatin) {
-        upstreamRes = await proxyFetch(targetUrl, {
-          method: "POST",
+      let pingResData = null;
+      if (isInit && req.body?.token && (proxyUrl || isPlatin)) {
+        pingResData = await performTwoStepPing({
+          targetUrl,
+          watchUrl: decodedWatchUrl,
+          providerOrigin: pageOrigin,
           session: proxySession,
-          headers: {
-            "Content-Type": "application/json",
-            Origin: targetOrigin,
-            Referer: decodedWatchUrl,
-            "User-Agent": UA,
-            ...MOBILE_HEADERS,
-            Accept: "*/*",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-          },
-          body: JSON.stringify(payload),
-          timeout: 6000,
-        }).catch(() => null);
+          sid: req.body?.sid,
+        });
       } else {
-        upstreamRes = await directFetch(targetUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Origin: targetOrigin,
-            Referer: decodedWatchUrl,
-            "User-Agent": UA,
-            ...MOBILE_HEADERS,
-            Accept: "*/*",
-          },
-          body: JSON.stringify(payload),
-          timeout: 3500,
-        }).catch(() => null);
+        let upstreamRes = null;
+        if (proxyUrl || isPlatin) {
+          upstreamRes = await proxyFetch(targetUrl, {
+            method: "POST",
+            session: proxySession,
+            headers: {
+              "Content-Type": "application/json",
+              Origin: targetOrigin,
+              Referer: decodedWatchUrl,
+              "User-Agent": UA,
+              ...MOBILE_HEADERS,
+              Accept: "*/*",
+              "Sec-Fetch-Dest": "empty",
+              "Sec-Fetch-Mode": "cors",
+              "Sec-Fetch-Site": "same-origin",
+            },
+            body: JSON.stringify(payload),
+            timeout: 6000,
+          }).catch(() => null);
+        } else {
+          upstreamRes = await directFetch(targetUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Origin: targetOrigin,
+              Referer: decodedWatchUrl,
+              "User-Agent": UA,
+              ...MOBILE_HEADERS,
+              Accept: "*/*",
+            },
+            body: JSON.stringify(payload),
+            timeout: 3500,
+          }).catch(() => null);
+        }
+
+        try {
+          pingResData = await upstreamRes.json();
+        } catch (e) {
+          pingResData = null;
+        }
       }
 
-      let pingResData;
-      try {
-        pingResData = await upstreamRes.json();
-      } catch (e) {
-        pingResData = null;
-      }
-
-      // If upstream rejected the ticket or returned stop/no token, refresh WatchLink on-the-fly!
+      // If upstream rejected the ticket or returned stop/no token, refresh WatchLink on-the-fly with safe 2-step ping!
       if (!pingResData || pingResData.stop || (!pingResData.token && isInit)) {
         if (eventId) {
           console.log(
@@ -1932,24 +2082,15 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
                 ? `${freshWatch.url}ping`
                 : `${freshWatch.url}/ping`;
               const freshSession = freshWatch.session || proxySession;
-              const freshRes = await proxyFetch(freshTarget, {
-                method: "POST",
+              const freshData = await performTwoStepPing({
+                targetUrl: freshTarget,
+                watchUrl: freshWatch.url,
+                providerOrigin: freshWatch.origin || pageOrigin,
                 session: freshSession,
-                headers: {
-                  "Content-Type": "application/json",
-                  Origin: targetOrigin,
-                  Referer: freshWatch.url,
-                  "User-Agent": UA,
-                  Accept: "*/*",
-                },
-                body: JSON.stringify(payload),
-                timeout: 6000,
-              }).catch(() => null);
-              if (freshRes && freshRes.ok) {
-                const freshData = await freshRes.json().catch(() => null);
-                if (freshData && freshData.token) {
-                  pingResData = freshData;
-                }
+                sid: req.body?.sid,
+              });
+              if (freshData && freshData.token) {
+                pingResData = freshData;
               }
             }
           } catch (_) {}
@@ -1987,16 +2128,20 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
           pingResData.wsUrl = getProxiedWsUrl(pingResData.wsUrl);
           if (pingResData.token) {
             const expMs = resolveTokenExpiry(pingResData.token);
+            const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
             const tokenPayload = {
               token: pingResData.token,
               wsUrl: pingResData.wsUrl,
               streamId: pingResData.streamId,
               expiresAt: expMs,
+              ttlMs: tokenTtlSec * 1000,
             };
             tableTokenCache.set(eventId, tokenPayload);
-            const tokenTtlSec = Math.max(30, Math.floor((expMs - Date.now()) / 1000));
             redisClient
               .set(`table_token:${eventId}`, tokenPayload, tokenTtlSec)
+              .catch(() => {});
+            redisClient
+              .publish("casino:table_update", { eventId, tokenPayload })
               .catch(() => {});
             pingCache.set(targetUrl, {
               data: pingResData,
@@ -2145,7 +2290,52 @@ router.get("/sports/hls/chunk.ts", async (req, res) => {
   }
 });
 
+// Real-Time Tree-Branch Status Inspector (Checks warm status of all 17 Casino tables in Redis/RAM)
+router.get("/tree-status", async (req, res) => {
+  try {
+    const now = Date.now();
+    const tableIds = Object.keys(GAME_MAP);
+    const tables = await Promise.all(
+      tableIds.map(async (id) => {
+        const [watchData, htmlObj, tokenObj, active] = await Promise.all([
+          redisClient.get(`watchlink:${id}`).catch(() => null),
+          redisClient.get(`html:${id}`).catch(() => null),
+          redisClient.get(`table_token:${id}`).catch(() => null),
+          isTableActive(id).catch(() => false),
+        ]);
+        const memHtml = playerCache.get(`casino_${id}`);
+        const memToken = tableTokenCache.get(id);
+        const effToken = isTokenValid(memToken) ? memToken : tokenObj;
+        return {
+          eventId: id,
+          name: GAME_MAP[id]?.name || id,
+          streamId: GAME_MAP[id]?.streamId || "",
+          active,
+          ramHtmlReady: Boolean(memHtml && memHtml.html && memHtml.expiresAt > now),
+          redisHtmlReady: Boolean(htmlObj && typeof htmlObj === "string" && htmlObj.includes("cfg")),
+          watchLinkRemainingSec: watchData?.expiresAt ? Math.max(0, Math.round((watchData.expiresAt - now) / 1000)) : 0,
+          tokenRemainingSec: effToken?.expiresAt ? Math.max(0, Math.round((effToken.expiresAt - now) / 1000)) : 0,
+          provider: watchData?.provider || null,
+          account: watchData?.account || null,
+        };
+      }),
+    );
+    res.json({
+      ok: true,
+      timestamp: new Date().toISOString(),
+      redis: redisClient.getStatus(),
+      totalTables: tables.length,
+      warmedTables: tables.filter((t) => t.redisHtmlReady && t.tokenRemainingSec > 0).length,
+      tables,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
 router.warmCasinoTable = warmCasinoTable;
+router.renewTableTokenOnly = renewTableTokenOnly;
+router.isTableActive = isTableActive;
 router.tableTokenCache = tableTokenCache;
 router.playerCache = playerCache;
 
