@@ -108,7 +108,7 @@ class RedisClient {
     return key.startsWith(this.prefix) ? key : `${this.prefix}${key}`;
   }
 
-  // --- Pub/Sub Engine (Zero-Crash & High-Speed Notification) ---
+  // --- Pub/Sub Engine (Zero-Crash & High-Speed Notification) ----
 
   /**
    * Publish a message to a channel.
