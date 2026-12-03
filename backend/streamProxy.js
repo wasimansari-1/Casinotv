@@ -137,6 +137,9 @@ const inFlightPlayers = new Map();
 const inFlightPings = new Map();
 const pingCache = new Map();
 const tableTokenCache = new Map(); // eventId -> { token, wsUrl, streamId, expiresAt, ttlMs }
+const _assetCache = new Map(); // asset -> { buffer, contentType, expiresAt }
+const _evictCooldown = new Map(); // eventId -> untilTimestamp
+const _pingRefreshCooldown = new Map(); // eventId -> untilTimestamp
 
 // Redis Pub/Sub Tree Sync ("Ped ki Daal -> Patte"):
 // Hydrates every worker/edge node's local RAM in <1ms whenever any table HTML or token updates.
@@ -174,21 +177,13 @@ bindCasinoTreePubSub();
 
 // Active Table Tracker: Tracks real viewer touch events per table to avoid blind batch warming
 const _activeTableTouches = new Map(); // eventId -> lastTouchTimestamp
-const _activeTouchRedisSync = new Map(); // eventId -> lastRedisWriteTimestamp
-const _pingErrorCooldown = new Map(); // eventId -> lastErrorTimestamp
-const _forceWarmCooldown = new Map(); // eventId -> lastForceWarmTimestamp
-const _assetCache = new Map(); // assetName -> { buffer, contentType, expiresAt }
 
 function recordTableTouch(eventId) {
   if (!eventId) return;
   const now = Date.now();
   _activeTableTouches.set(eventId, now);
-  // Persist touch in Redis at most once per 30s per table to avoid redundant Redis writes
-  const lastSync = _activeTouchRedisSync.get(eventId) || 0;
-  if (now - lastSync >= 30000) {
-    _activeTouchRedisSync.set(eventId, now);
-    redisClient.set(`active_table:${eventId}`, now, 1800).catch(() => {});
-  }
+  // Persist touch in Redis (30-min TTL) to coordinate across all PM2 workers
+  redisClient.set(`active_table:${eventId}`, now, 1800).catch(() => {});
 }
 
 async function isTableActive(eventId, maxAgeMs = 10 * 60 * 1000) {
@@ -364,12 +359,8 @@ async function renewTableTokenOnly(eventId) {
 
     if (!pingData || pingData.stop || !pingData.token || !pingData.wsUrl) {
       if (pingData && pingData.stop) {
-        const lastForce = _forceWarmCooldown.get(eventId) || 0;
-        if (Date.now() - lastForce >= 15000) {
-          _forceWarmCooldown.set(eventId, Date.now());
-          console.warn(`[Token Sentinel] Upstream returned stop for ${eventId}, refreshing full table cleanly...`);
-          return warmCasinoTable(eventId, true);
-        }
+        console.warn(`[Token Sentinel] Upstream returned stop for ${eventId}, refreshing full table cleanly...`);
+        return warmCasinoTable(eventId, true);
       }
       return false;
     }
@@ -1640,7 +1631,7 @@ function getPatchedPlayerJs() {
     "",
   );
 
-  // 2. Infinite retry on table startup instead of giving up after 5 tries (3s human pace)
+  // 2. Infinite retry on table startup instead of giving up after 5 tries (3s spacing avoids proxy ping floods)
   text = text.replace(
     /for\(let t=0;t<5&&!p\.ready&&!p\.ended;t\+\+\)t&&await new Promise\(e=>setTimeout\(e,3e3\)\),await p\.ping\(!0\);/g,
     "for(let t=0;!p.ready&&!p.ended;t++){if(t>0)await new Promise(e=>setTimeout(e,3000));try{await p.ping(!0)}catch(e){}}",
@@ -1682,10 +1673,10 @@ function getPatchedPlayerJs() {
     'tryPlay(){this.video.muted=!0;this.video.defaultMuted=!0;this.video.playsInline=!0;this.video.setAttribute("playsinline","");this.video.setAttribute("webkit-playsinline","");const e=this.video.play();',
   );
 
-  // 8. Safe 2.5s Auto-Reconnect (Prevents proxy retry floods while keeping fast recovery)
+  // 8. 2000ms Auto-Reconnect (Fast recovery while preventing 300ms proxy ping storms on stalled tabs)
   text = text.replace(
     /this\.reconnectTimer\s*=\s*setTimeout\(\(\)\s*=>\s*this\.retryNow\(\),\s*r\)/g,
-    "this.reconnectTimer = setTimeout(() => this.retryNow(), 2500)",
+    "this.reconnectTimer = setTimeout(() => this.retryNow(), 2000)",
   );
 
   // 8b. Ensure retryNow explicitly requests a fresh token and handshake (init: true, token: true)
@@ -1779,38 +1770,37 @@ router.get("/player-assets/:asset", async (req, res) => {
 
     const upstreamAssetUrl = `https://live.livecdnplatin.com/player/${asset}`;
 
-    // Direct fetch ONLY from CDN (Never burn 1 GB residential proxy quota on static assets!)
-    let upstreamRes = null;
-    try {
-      upstreamRes = await directFetch(upstreamAssetUrl, {
-        headers: {
-          "User-Agent": UA,
-          Referer: "https://live.livecdnplatin.com/",
-        },
-        timeout: 6000,
-      });
-    } catch (_) {
-      upstreamRes = null;
-    }
+    // Direct fetch ONLY from CDN (Never burn residential proxy quota on static assets)
+    const upstreamRes = await directFetch(upstreamAssetUrl, {
+      headers: {
+        "User-Agent": UA,
+        Referer: "https://live.livecdnplatin.com/",
+      },
+      timeout: 5000,
+    }).catch(() => null);
 
     if (!upstreamRes || !upstreamRes.ok) {
       return res
         .status(upstreamRes ? upstreamRes.status : 502)
-        .send("Asset not found");
+        .send("Asset unavailable");
     }
 
     let contentType =
       upstreamRes.headers.get("content-type") || "application/octet-stream";
-    const buffer = Buffer.from(await upstreamRes.arrayBuffer());
-    _assetCache.set(asset, {
-      buffer,
-      contentType,
-      expiresAt: Date.now() + 86400 * 1000,
-    });
     res.setHeader("Content-Type", contentType);
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Cache-Control", "public, max-age=86400");
 
+    const buffer = Buffer.from(await upstreamRes.arrayBuffer());
+    if (_assetCache.size >= 50) {
+      const oldestKey = _assetCache.keys().next().value;
+      _assetCache.delete(oldestKey);
+    }
+    _assetCache.set(asset, {
+      buffer,
+      contentType,
+      expiresAt: Date.now() + 24 * 3600 * 1000,
+    });
     return res.send(buffer);
   } catch (err) {
     res.status(500).send("Error proxying asset");
@@ -1832,6 +1822,19 @@ router.post("/evict", express.json(), async (req, res) => {
   if (!eventId) {
     return res.status(400).json({ ok: false, error: "eventId is required" });
   }
+
+  const nowTs = Date.now();
+  const evictUntil = _evictCooldown.get(eventId) || 0;
+  if (nowTs < evictUntil) {
+    return res.status(200).json({
+      ok: true,
+      eventId,
+      reason,
+      throttled: true,
+      retryAfterMs: evictUntil - nowTs,
+    });
+  }
+  _evictCooldown.set(eventId, nowTs + 30000);
 
   console.warn(
     `[Stream Evict] ⚡ Table ${eventId} evicted by canary watchdog (Reason: ${reason})`,
@@ -1997,20 +2000,6 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
       tzo: req.body?.tzo !== undefined ? req.body.tzo : 330,
     };
 
-    // Anti-storm cooldown: if upstream ping for this table failed <5s ago, do not hammer proxy
-    const lastPingErr = eventId ? _pingErrorCooldown.get(eventId) || 0 : 0;
-    if (eventId && Date.now() - lastPingErr < 5000) {
-      return res.status(200).json({
-        ok: false,
-        state: "connecting",
-        streamId: fallbackStreamId,
-        wsUrl: getProxiedWsUrl(fallbackWsUrl),
-        token: "",
-        maintenance: null,
-        stop: false,
-      });
-    }
-
     // Deduplicate concurrent in-flight ping requests for the same table & target
     const flightKey = `${eventId}_${targetUrl}`;
     if (inFlightPings.has(flightKey)) {
@@ -2020,6 +2009,7 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
       } catch (_) {}
     }
 
+    let didForceRefresh = false;
     const pingTask = (async () => {
       // 1. Fast check if table already has an active, valid JWT token in RAM or Redis
       if (eventId && isInit) {
@@ -2100,6 +2090,37 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
         }
       }
 
+      // If upstream rejected the ticket or returned stop/no token, refresh WatchLink on-the-fly with 15s anti-storm cooldown!
+      if (!pingResData || pingResData.stop || (!pingResData.token && isInit)) {
+        const cooldownUntil = eventId ? (_pingRefreshCooldown.get(eventId) || 0) : 0;
+        if (eventId && Date.now() >= cooldownUntil) {
+          _pingRefreshCooldown.set(eventId, Date.now() + 15000);
+          didForceRefresh = true;
+          console.log(
+            `[Proxy-Ping] Upstream rejected or expired ticket for ${eventId}. Refreshing watch link on-the-fly...`,
+          );
+          try {
+            const freshWatch = await getWatchUrl(eventId, { forceFresh: true });
+            if (freshWatch && freshWatch.url) {
+              const freshTarget = freshWatch.url.endsWith("/")
+                ? `${freshWatch.url}ping`
+                : `${freshWatch.url}/ping`;
+              const freshSession = freshWatch.session || proxySession;
+              const freshData = await performTwoStepPing({
+                targetUrl: freshTarget,
+                watchUrl: freshWatch.url,
+                providerOrigin: freshWatch.origin || pageOrigin,
+                session: freshSession,
+                sid: req.body?.sid,
+              });
+              if (freshData && freshData.token) {
+                pingResData = freshData;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
       // If upstream still unreachable, fall back to cached active token if still valid
       if ((!pingResData || !pingResData.token) && eventId) {
         const cachedToken = tableTokenCache.get(eventId);
@@ -2169,29 +2190,26 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
       return res.status(200).json(data);
     }
 
-    // Upstream returned non-JSON, 403, or missing token: Cooldown-guarded single-flight auto-heal
-    if (eventId) {
-      const lastForce = _forceWarmCooldown.get(eventId) || 0;
-      if (Date.now() - lastForce >= 15000) {
-        _forceWarmCooldown.set(eventId, Date.now());
-        console.log(
-          `[Proxy-Ping] Stale session or missing token for table ${eventId}. Force-refreshing fresh token on the fly...`,
-        );
-        await warmCasinoTable(eventId, true);
-        const freshToken = tableTokenCache.get(eventId);
-        if (isTokenValid(freshToken)) {
-          return res.status(200).json({
-            ok: true,
-            state: "live",
-            streamId: freshToken.streamId || fallbackStreamId,
-            wsUrl: getProxiedWsUrl(freshToken.wsUrl || fallbackWsUrl),
-            token: freshToken.token,
-            maintenance: null,
-            stop: false,
-          });
-        }
+    // Upstream returned non-JSON, 403, or missing token: Auto-heal only if not already refreshed/cooled down
+    const healCooldownUntil = eventId ? (_pingRefreshCooldown.get(eventId) || 0) : 0;
+    if (eventId && !didForceRefresh && Date.now() >= healCooldownUntil) {
+      _pingRefreshCooldown.set(eventId, Date.now() + 15000);
+      console.log(
+        `[Proxy-Ping] Stale session or missing token for table ${eventId}. Force-refreshing fresh token on the fly...`,
+      );
+      await warmCasinoTable(eventId, true);
+      const freshToken = tableTokenCache.get(eventId);
+      if (isTokenValid(freshToken)) {
+        return res.status(200).json({
+          ok: true,
+          state: "live",
+          streamId: freshToken.streamId || fallbackStreamId,
+          wsUrl: getProxiedWsUrl(freshToken.wsUrl || fallbackWsUrl),
+          token: freshToken.token,
+          maintenance: null,
+          stop: false,
+        });
       }
-      _pingErrorCooldown.set(eventId, Date.now());
     }
 
     // Fallback if warmCasinoTable couldn't get fresh token - preserve known token ONLY if still valid

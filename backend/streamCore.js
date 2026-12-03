@@ -34,27 +34,26 @@ const CONFIG = {
 let _cachedAgent = null;
 let _cachedProxyUrl = null;
 const _sessionAgentPool = new Map(); // effectiveProxyUrl -> https.Agent with persistent Keep-Alive
-let _currentStickySession = 10999;
-
-const STICKY_WINDOW_MS = Math.max(
-  60 * 1000,
-  (parseInt(process.env.PROXY_STICKY_HOURS, 10) || 24) * 60 * 60 * 1000,
-);
-
-function getDailySessionBucket() {
-  return Math.floor(Date.now() / STICKY_WINDOW_MS);
-}
-
-function applyStickyWindow(rawSession) {
-  const slot = Math.abs(parseInt(rawSession, 10) || 10001);
-  const dayMod = getDailySessionBucket() % 900; // Deterministic 24h rotation across all PM2 workers
-  return (dayMod + 1) * 100000 + slot;
-}
+let _currentStickySession = Math.floor(Math.random() * 8000) + 1000;
 
 const _tableSessionMap = new Map();
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function getDailyStickyBucket() {
+  // Deterministic 24-hour bucket shared across all PM2 workers (rotates once every 24 hours)
+  return Math.floor(Date.now() / DAY_MS) % 90;
+}
+
+function get24hStickySession(rawSession) {
+  const base = Math.abs(parseInt(rawSession, 10) || 10001);
+  const bucket = getDailyStickyBucket();
+  const slot = base % 10000;
+  // Always 6 digits (100000..999999), preserving 1:1 per-table/account isolation while rotating every 24h
+  return 100000 + bucket * 10000 + slot;
+}
 
 function getSessionForTable(tableId) {
-  if (!tableId) return _currentStickySession || 10999;
+  if (!tableId) return _currentStickySession || 10001;
   const tid = String(tableId);
   if (_tableSessionMap.has(tid)) {
     return _tableSessionMap.get(tid);
@@ -76,7 +75,7 @@ function rotateTableSession(tableId, reason = "") {
   if (!tableId) return rotateStickySession(reason);
   const tid = String(tableId);
   const current = getSessionForTable(tid);
-  const next = current + 1000;
+  const next = current >= 10900 ? (current % 100) + 10001 : current + 100;
   _tableSessionMap.set(tid, next);
   console.log(
     `[StreamCore] 🔄 Rotated sticky session for table ${tid}: #${current} -> #${next} (Reason: ${reason || "table rotation"})`,
@@ -86,20 +85,22 @@ function rotateTableSession(tableId, reason = "") {
 
 function getEffectiveProxyUrl(proxyUrlStr, sessionOverride = null) {
   if (!proxyUrlStr) return null;
-  // Map Webshare residential proxy to Indian 24-Hour Sticky Residential Sessions (auto-rotates every 24h)
+  // Map Webshare residential proxy to Indian 24-Hour Sticky Residential Sessions (rotates cleanly every 24h)
   if (proxyUrlStr.includes("webshare.io")) {
-    const rawSession = sessionOverride || _currentStickySession || 10999;
-    const stickySession = applyStickyWindow(rawSession);
+    const rawSession = sessionOverride || _currentStickySession || 10001;
+    const effectiveSession = get24hStickySession(rawSession);
     try {
       const u = new URL(proxyUrlStr);
-      const baseUser =
-        u.username.replace(/(?:-in(?:-[\w\d]+)?|-rotate)$/i, "") || u.username;
-      u.username = `${baseUser}-in-${stickySession}`;
+      const baseUser = decodeURIComponent(u.username || "bbmraujs").replace(
+        /(?:-[a-z]{2})?(?:-rotate)?(?:-\d+)?$/i,
+        "",
+      );
+      u.username = `${baseUser}-in-${effectiveSession}`;
       return u.toString();
     } catch (_) {
       return proxyUrlStr.replace(
         /bbmraujs(?:-in)?(?:-rotate)?(?:-[\w\d]+)?/,
-        `bbmraujs-in-${stickySession}`,
+        `bbmraujs-in-${effectiveSession}`,
       );
     }
   }
@@ -813,9 +814,9 @@ async function getAuthToken(providerKey = "cbtf", forceRefresh = false, targetAc
   const provider = PROVIDERS[providerKey] || PROVIDERS.cbtf;
   const acc = targetAccount || provider.accounts[0];
   const accUser = acc?.user || "default";
-  const dayBucketMod = getDailySessionBucket() % 900;
-  const cacheKey = `${providerKey}:${accUser}:d${dayBucketMod}`;
-  const redisAuthKey = `auth:${providerKey}:${accUser}:d${dayBucketMod}`;
+  const dayBucket = getDailyStickyBucket();
+  const cacheKey = `${providerKey}:${accUser}:d${dayBucket}`;
+  const redisAuthKey = `auth:${providerKey}:${accUser}:d${dayBucket}`;
   const accountSession = acc?.session || _currentStickySession;
 
   // 1. Check local in-memory cache
@@ -1369,13 +1370,16 @@ async function getWatchUrl(eventId, options = {}) {
   const cacheKey = `watchlink:${eventId}`;
   const forceFresh = Boolean(options.forceFresh);
 
+  const currentDayBucket = getDailyStickyBucket();
+
   // 1. Check Distributed Redis Cache (Shared across all PM2 workers)
   if (!forceFresh) {
     const redisCached = await redisClient.get(cacheKey);
     if (
       redisCached &&
       redisCached.url &&
-      Date.now() < (redisCached.expiresAt || 0)
+      Date.now() < (redisCached.expiresAt || 0) &&
+      (redisCached.dayBucket === undefined || redisCached.dayBucket === currentDayBucket)
     ) {
       providerManager.trackCacheHit(redisCached.provKey || "startexch");
       logAudit({
@@ -1395,7 +1399,11 @@ async function getWatchUrl(eventId, options = {}) {
 
     // 2. Check local in-memory cache fallback
     const memCached = watchLinkCache.get(eventId);
-    if (memCached && Date.now() < memCached.expiresAt) {
+    if (
+      memCached &&
+      Date.now() < memCached.expiresAt &&
+      (memCached.dayBucket === undefined || memCached.dayBucket === currentDayBucket)
+    ) {
       providerManager.trackCacheHit(memCached.provKey || "startexch");
       logAudit({
         provider: memCached.provider,
@@ -1576,6 +1584,7 @@ async function getWatchUrl(eventId, options = {}) {
                       provKey: provKey,
                       origin: provider.casinoBase || provider.base,
                       session: tableSession,
+                      dayBucket: currentDayBucket,
                       account: targetAcc?.user,
                       expiresAt: Date.now() + ttlSec * 1000,
                     };
@@ -1652,8 +1661,9 @@ async function getWatchUrl(eventId, options = {}) {
                     const oldUser = targetAcc?.user;
                     const nextSession = Math.floor(Math.random() * 8000) + 1000;
                     if (targetAcc) targetAcc.session = nextSession;
-                    _accountTokenCache.delete(`${provKey}:${oldUser}`);
-                    await redisClient.del(`auth:${provKey}:${oldUser}`).catch(() => {});
+                    const errDayBucket = getDailyStickyBucket();
+                    _accountTokenCache.delete(`${provKey}:${oldUser}:d${errDayBucket}`);
+                    await redisClient.del(`auth:${provKey}:${oldUser}:d${errDayBucket}`).catch(() => {});
 
                     // Smart Brain: Only switch if backup account exists; NEVER re-login loop on a single-account provider!
                     rotateTableAccount(eventId);
@@ -1690,8 +1700,9 @@ async function getWatchUrl(eventId, options = {}) {
                         `Token expired (401) for account ${targetAcc?.user}. Refreshing / failing over...`,
                     });
                     // Clear cached auth token for this account
-                    _accountTokenCache.delete(`${provKey}:${targetAcc?.user}`);
-                    await redisClient.del(`auth:${provKey}:${targetAcc?.user}`).catch(() => {});
+                    const authDayBucket = getDailyStickyBucket();
+                    _accountTokenCache.delete(`${provKey}:${targetAcc?.user}:d${authDayBucket}`);
+                    await redisClient.del(`auth:${provKey}:${targetAcc?.user}:d${authDayBucket}`).catch(() => {});
 
                     // Instant failover to next account if repeated 401
                     if (attempt > 0) {
@@ -2134,12 +2145,12 @@ try {
 } catch (_) {}
 
 // ============================================================================
-// Enterprise Autonomous Background Harvester & Pre-Warming Daemon
-// Keeps all 17 tables pre-warmed & active in Redis 24/7 with zero end-user latency.
+// Enterprise Autonomous Active-Only Harvester & Token Renewal Daemon
+// Keeps ONLY tables with active viewers fresh in Redis (0 idle proxy bandwidth!).
 // Decouples lightweight /ping token renewal from WatchLink/HTML renewal to stop proxy storms.
 // ============================================================================
 let _harvesterRunning = false;
-const _harvesterFailCooldown = new Map();
+const _harvesterBackoffUntil = new Map();
 
 async function prewarmAllTables() {
   if (_harvesterRunning) return;
@@ -2159,38 +2170,44 @@ async function prewarmAllTables() {
       streamProxy = require("./streamProxy");
     } catch (_) {}
 
-    // Bandwidth Saver: ONLY warm/renew tables that have active viewers right now.
-    // Idle tables with 0 viewers consume 0 proxy requests & 0 MB!
-    let activeIds = [];
+    // ONLY harvest/renew tables that have had a real viewer touch in the last 10 minutes
+    const activeTables = [];
     if (streamProxy && typeof streamProxy.isTableActive === "function") {
-      const checks = await Promise.all(
-        tableIds.map(async (id) =>
-          (await streamProxy.isTableActive(id).catch(() => false)) ? id : null,
-        ),
+      await Promise.all(
+        tableIds.map(async (id) => {
+          if (await streamProxy.isTableActive(id, 10 * 60 * 1000).catch(() => false)) {
+            activeTables.push(id);
+          }
+        }),
       );
-      activeIds = checks.filter(Boolean);
     }
 
-    if (activeIds.length === 0) {
+    if (activeTables.length === 0) {
       return;
     }
 
-    for (const tableId of activeIds) {
+    for (const tableId of activeTables) {
       try {
-        const lastFailAt = _harvesterFailCooldown.get(tableId) || 0;
-        if (Date.now() - lastFailAt < 30000) {
+        const now = Date.now();
+        const backoffUntil = _harvesterBackoffUntil.get(tableId) || 0;
+        if (now < backoffUntil) {
           continue;
         }
 
-        const now = Date.now();
         const [watchData, htmlObj, tokenObj] = await Promise.all([
           redisClient.get(`watchlink:${tableId}`).catch(() => null),
           redisClient.get(`html:${tableId}`).catch(() => null),
           redisClient.get(`table_token:${tableId}`).catch(() => null),
         ]);
 
+        const currentBucket = getDailyStickyBucket();
         const watchRemainingMs = Number(watchData?.expiresAt || 0) - now;
-        const watchHealthy = Boolean(watchData && watchData.url && watchRemainingMs > 60000);
+        const watchHealthy = Boolean(
+          watchData &&
+            watchData.url &&
+            watchRemainingMs > 60000 &&
+            (watchData.dayBucket === undefined || watchData.dayBucket === currentBucket),
+        );
         const htmlHealthy = Boolean(
           htmlObj &&
             typeof htmlObj === "string" &&
@@ -2208,6 +2225,7 @@ async function prewarmAllTables() {
           continue;
         }
 
+        let ok = false;
         if (
           watchHealthy &&
           htmlHealthy &&
@@ -2216,36 +2234,37 @@ async function prewarmAllTables() {
         ) {
           // Fast path: WatchLink + HTML are healthy; ONLY renew play token via lightweight 2-step /ping!
           console.log(
-            `[Harvester Daemon] 🔑 Lightweight token renewal for active table ${tableId} (${GAME_MAP[tableId]?.name}) [Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]`,
+            `[Harvester Daemon] 🔑 Lightweight token renewal for ${tableId} (${GAME_MAP[tableId]?.name}) [Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]`,
           );
-          const ok = await streamProxy.renewTableTokenOnly(tableId);
+          ok = await streamProxy.renewTableTokenOnly(tableId);
           if (!ok) {
-            _harvesterFailCooldown.set(tableId, Date.now());
+            _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
           }
           await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 400)));
           continue;
         }
 
-        // Full warm only when WatchLink or HTML is genuinely missing/expiring (<60s) on an active table
+        // Full warm only when active table's WatchLink or HTML is genuinely missing/expiring (<60s)
         console.log(
           `[Harvester Daemon] 🎯 Pre-warming active table ${tableId} (${GAME_MAP[tableId]?.name}) [Watch left: ${Math.max(0, Math.round(watchRemainingMs / 1000))}s, Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]...`,
         );
 
-        let warmed = true;
         if (streamProxy && typeof streamProxy.warmCasinoTable === "function") {
-          warmed = await streamProxy.warmCasinoTable(tableId, false);
+          ok = await streamProxy.warmCasinoTable(tableId, false);
         } else {
-          await getWatchUrl(tableId, { forceFresh: false });
+          const w = await getWatchUrl(tableId, { forceFresh: false });
+          ok = Boolean(w && w.url);
         }
-        if (!warmed) {
-          _harvesterFailCooldown.set(tableId, Date.now());
+
+        if (!ok) {
+          _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
         }
 
         // Natural human browsing delay (2.0s + 500ms jitter)
         const delay = 2000 + Math.floor(Math.random() * 500);
         await new Promise((r) => setTimeout(r, delay));
       } catch (err) {
-        _harvesterFailCooldown.set(tableId, Date.now());
+        _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
         console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
       }
     }

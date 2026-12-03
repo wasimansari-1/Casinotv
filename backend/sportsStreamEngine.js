@@ -56,6 +56,8 @@ const sportsWatchLinkCache = new Map(); // streamId -> { url, origin, provider, 
 const sportsPingCache = new Map(); // targetUrl -> { data, timestamp }
 const sportsTokenCache = new Map(); // eventId/streamId -> { streamId, token, wsUrl, hlsUrl, expiresAt }
 const inFlightSportsPlayers = new Map(); // deduplicate concurrent requests for same match
+const _sportsPingCooldown = new Map(); // eventId -> untilTimestamp
+const _sportsEvictCooldown = new Map(); // eventId -> untilTimestamp
 
 // Cross-PM2 / Cluster eviction listener via Redis Pub/Sub
 redisClient.subscribe("sports:evict", (msg) => {
@@ -947,7 +949,7 @@ router.get("/events", async (req, res) => {
       const redisEvents = await redisClient.get("sports:events_list");
       if (redisEvents && Array.isArray(redisEvents) && redisEvents.length > 0) {
         sportsEventsCache.data = redisEvents;
-        sportsEventsCache.expiresAt = Date.now() + 120000;
+        sportsEventsCache.expiresAt = Date.now() + 60000;
         return redisEvents;
       }
     } catch (_) {}
@@ -960,11 +962,65 @@ router.get("/events", async (req, res) => {
       7: "Horse Racing",
     };
 
+    const parseEventsPayload = async (upstreamRes, provKey) => {
+      const d = await upstreamRes.json();
+      const result = [];
+
+      if (d?.data) {
+        for (const [sId, list] of Object.entries(d.data)) {
+          if (Array.isArray(list)) {
+            for (const ev of list) {
+              const eid = String(ev.exEventId || ev._id || "");
+              const name = (ev.eventName || "").trim();
+              if (!eid || !name) continue;
+
+              const isInPlay = Boolean(
+                ev?.oddsData?.inPlay ?? ev?.inPlay ?? false,
+              );
+              const isStreaming = Boolean(ev?.isStreaming ?? false);
+              const hasCachedLink = sportsWatchLinkCache.has(`sports_watchlink:${eid}`);
+              const hasTv = isStreaming || hasCachedLink;
+              result.push({
+                id: eid,
+                name: name,
+                sportId: String(sId),
+                sportName: sportNames[sId] || "Other Sport",
+                tournament: ev.tournamentName || "",
+                inPlay: isInPlay,
+                isStreaming: isStreaming,
+                hasTv: hasTv,
+                eventTime: ev.eventTime || "",
+                tv: hasTv,
+              });
+            }
+          }
+        }
+      }
+
+      if (result.length > 0) {
+        result.sort((a, b) => {
+          if (a.hasTv && !b.hasTv) return -1;
+          if (!a.hasTv && b.hasTv) return 1;
+          if (a.inPlay && !b.inPlay) return -1;
+          if (!a.inPlay && b.inPlay) return 1;
+          return 0;
+        });
+
+        sportsEventsCache.data = result;
+        sportsEventsCache.expiresAt = Date.now() + 120000; // 120s cache
+        await redisClient
+          .set("sports:events_list", result, 120)
+          .catch(() => {});
+        return result;
+      }
+      return null;
+    };
+
+    // 1. Try ultra-fast directFetch across all providers first (0 proxy bandwidth!)
     for (const provKey of providerList) {
       try {
         const provider = PROVIDERS[provKey];
-        // 1. Ultra-fast direct fetch without proxy (Zero proxy bandwidth, <800ms load time)
-        let upstreamRes = await directFetch(
+        const upstreamRes = await directFetch(
           `${provider.base}/api/exchange/market/matchodds/allEventsList`,
           {
             method: "POST",
@@ -980,84 +1036,45 @@ router.get("/events", async (req, res) => {
           },
         ).catch(() => null);
 
-        // Fallback to proxyFetch only if direct fails
-        if (!upstreamRes || !upstreamRes.ok) {
-          const token = await getAuthToken(provKey);
-          upstreamRes = await proxyFetch(
-            `${provider.base}/api/exchange/market/matchodds/allEventsList`,
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-                Origin: provider.base,
-                Referer: `${provider.base}/`,
-                "User-Agent": UA,
-                ...MOBILE_HEADERS,
-              },
-              body: JSON.stringify({}),
-              timeout: 6000,
-            },
-          );
-        }
-
-        const d = await upstreamRes.json();
-        const result = [];
-
-        if (d?.data) {
-          for (const [sId, list] of Object.entries(d.data)) {
-            if (Array.isArray(list)) {
-              for (const ev of list) {
-                const eid = String(ev.exEventId || ev._id || "");
-                const name = (ev.eventName || "").trim();
-                if (!eid || !name) continue;
-
-                const isInPlay = Boolean(
-                  ev?.oddsData?.inPlay ?? ev?.inPlay ?? false,
-                );
-                const isStreaming = Boolean(ev?.isStreaming ?? false);
-                const hasCachedLink = sportsWatchLinkCache.has(`sports_watchlink:${eid}`);
-                const hasTv = isStreaming || hasCachedLink;
-                result.push({
-                  id: eid,
-                  name: name,
-                  sportId: String(sId),
-                  sportName: sportNames[sId] || "Other Sport",
-                  tournament: ev.tournamentName || "",
-                  inPlay: isInPlay,
-                  isStreaming: isStreaming,
-                  hasTv: hasTv,
-                  eventTime: ev.eventTime || "",
-                  tv: hasTv,
-                });
-              }
-            }
-          }
-        }
-
-        if (result.length > 0) {
-          // Prioritize confirmed TV feeds, then in-play matches at the top
-          result.sort((a, b) => {
-            if (a.hasTv && !b.hasTv) return -1;
-            if (!a.hasTv && b.hasTv) return 1;
-            if (a.inPlay && !b.inPlay) return -1;
-            if (!a.inPlay && b.inPlay) return 1;
-            return 0;
-          });
-
-          sportsEventsCache.data = result;
-          sportsEventsCache.expiresAt = Date.now() + 120000; // 120s cache to save proxy bandwidth
-          await redisClient
-            .set("sports:events_list", result, 120)
-            .catch(() => {});
-          return result;
+        if (upstreamRes && upstreamRes.ok) {
+          const parsed = await parseEventsPayload(upstreamRes, provKey);
+          if (parsed) return parsed;
         }
       } catch (err) {
         console.warn(
-          `[SportsEngine] Failed to fetch events from ${provKey}:`,
+          `[SportsEngine] Direct events fetch warning on ${provKey}:`,
           err.message,
         );
       }
+    }
+
+    // 2. Fallback to a single proxyFetch only if all directFetch attempts failed
+    try {
+      const provKey = "nice444";
+      const provider = PROVIDERS[provKey];
+      const token = await getAuthToken(provKey);
+      const upstreamRes = await proxyFetch(
+        `${provider.base}/api/exchange/market/matchodds/allEventsList`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+            Origin: provider.base,
+            Referer: `${provider.base}/`,
+            "User-Agent": UA,
+            ...MOBILE_HEADERS,
+          },
+          body: JSON.stringify({}),
+          timeout: 6000,
+        },
+      );
+      if (upstreamRes && upstreamRes.ok) {
+        const parsed = await parseEventsPayload(upstreamRes, provKey);
+        if (parsed) return parsed;
+      }
+    } catch (err) {
+      console.warn(`[SportsEngine] Proxy fallback events fetch failed:`, err.message);
     }
     return sportsEventsCache.data || [];
   })();
@@ -1452,6 +1469,18 @@ router.all("/evict", express.json(), async (req, res) => {
     return res.status(400).json({ ok: false, error: "Missing eventId" });
   }
 
+  const nowTs = Date.now();
+  const evictUntil = _sportsEvictCooldown.get(eventId) || 0;
+  if (nowTs < evictUntil) {
+    return res.json({
+      ok: true,
+      eventId,
+      throttled: true,
+      retryAfterMs: evictUntil - nowTs,
+    });
+  }
+  _sportsEvictCooldown.set(eventId, nowTs + 30000);
+
   console.warn(
     `[Sports Evict] ⚡ Evicting cache for ${eventId} (Reason: ${reason})`,
   );
@@ -1715,8 +1744,10 @@ router.post("/proxy-ping", async (req, res) => {
       });
     }
 
-    // 3. Auto-Heal on the fly if old watchUrl/sid expired or rejected:
-    if (eventId) {
+    // 3. Auto-Heal on the fly if old watchUrl/sid expired or rejected (15s anti-storm cooldown):
+    const pingCooldownUntil = eventId ? (_sportsPingCooldown.get(eventId) || 0) : 0;
+    if (eventId && Date.now() >= pingCooldownUntil) {
+      _sportsPingCooldown.set(eventId, Date.now() + 15000);
       console.warn(`[SportsEngine] Ping rejected/expired for ${eventId}, auto-refreshing session...`);
       const freshEntry = await refreshSportsPingSession(eventId, "4").catch(() => null);
       if (freshEntry && freshEntry.token) {
