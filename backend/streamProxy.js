@@ -358,11 +358,8 @@ async function renewTableTokenOnly(eventId) {
     });
 
     if (!pingData || pingData.stop || !pingData.token || !pingData.wsUrl) {
-      if (pingData && pingData.stop) {
-        console.warn(`[Token Sentinel] Upstream returned stop for ${eventId}, refreshing full table cleanly...`);
-        return warmCasinoTable(eventId, true);
-      }
-      return false;
+      console.warn(`[Token Sentinel] Ping invalid/stopped for ${eventId}, refreshing full table cleanly...`);
+      return warmCasinoTable(eventId, true);
     }
 
     const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
@@ -2090,32 +2087,28 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
         }
       }
 
-      // If upstream rejected the ticket or returned stop/no token, refresh WatchLink on-the-fly with 15s anti-storm cooldown!
+      // If upstream rejected the ticket or returned stop/no token, run full warmCasinoTable (updates watchUrl + HTML sid + token) with 15s cooldown!
       if (!pingResData || pingResData.stop || (!pingResData.token && isInit)) {
         const cooldownUntil = eventId ? (_pingRefreshCooldown.get(eventId) || 0) : 0;
         if (eventId && Date.now() >= cooldownUntil) {
           _pingRefreshCooldown.set(eventId, Date.now() + 15000);
           didForceRefresh = true;
           console.log(
-            `[Proxy-Ping] Upstream rejected or expired ticket for ${eventId}. Refreshing watch link on-the-fly...`,
+            `[Proxy-Ping] Upstream rejected or expired ticket for ${eventId}. Refreshing full table & token cleanly...`,
           );
           try {
-            const freshWatch = await getWatchUrl(eventId, { forceFresh: true });
-            if (freshWatch && freshWatch.url) {
-              const freshTarget = freshWatch.url.endsWith("/")
-                ? `${freshWatch.url}ping`
-                : `${freshWatch.url}/ping`;
-              const freshSession = freshWatch.session || proxySession;
-              const freshData = await performTwoStepPing({
-                targetUrl: freshTarget,
-                watchUrl: freshWatch.url,
-                providerOrigin: freshWatch.origin || pageOrigin,
-                session: freshSession,
-                sid: req.body?.sid,
-              });
-              if (freshData && freshData.token) {
-                pingResData = freshData;
-              }
+            await warmCasinoTable(eventId, true);
+            const healedToken = tableTokenCache.get(eventId);
+            if (isTokenValid(healedToken)) {
+              return {
+                ok: true,
+                state: "live",
+                streamId: healedToken.streamId || fallbackStreamId,
+                wsUrl: getProxiedWsUrl(healedToken.wsUrl || fallbackWsUrl),
+                token: healedToken.token,
+                maintenance: null,
+                stop: false,
+              };
             }
           } catch (_) {}
         }

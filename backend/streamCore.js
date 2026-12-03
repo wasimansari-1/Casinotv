@@ -360,8 +360,19 @@ function proxyFetch(urlStr, options = {}, redirectCount = 0, retryCount = 0) {
             err.message.includes("504") ||
             err.message.includes("ECONNRESET") ||
             err.message.includes("ETIMEDOUT") ||
+            err.message.includes("timed out") ||
             err.message.includes("socket hang up"));
         if (isTransient && retryCount < 3) {
+          if (proxyUrl && err.message.includes("Proxy CONNECT")) {
+            const eff = getEffectiveProxyUrl(proxyUrl, options.session);
+            const staleAgent = _sessionAgentPool.get(eff);
+            if (staleAgent) {
+              _sessionAgentPool.delete(eff);
+              try {
+                staleAgent.destroy();
+              } catch (_) {}
+            }
+          }
           const delay = 150 * Math.pow(2, retryCount);
           return setTimeout(() => {
             const freshOptions = { ...options };
