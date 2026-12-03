@@ -947,7 +947,7 @@ router.get("/events", async (req, res) => {
       const redisEvents = await redisClient.get("sports:events_list");
       if (redisEvents && Array.isArray(redisEvents) && redisEvents.length > 0) {
         sportsEventsCache.data = redisEvents;
-        sportsEventsCache.expiresAt = Date.now() + 60000;
+        sportsEventsCache.expiresAt = Date.now() + 120000;
         return redisEvents;
       }
     } catch (_) {}
@@ -1046,9 +1046,9 @@ router.get("/events", async (req, res) => {
           });
 
           sportsEventsCache.data = result;
-          sportsEventsCache.expiresAt = Date.now() + 60000; // 60s cache
+          sportsEventsCache.expiresAt = Date.now() + 120000; // 120s cache to save proxy bandwidth
           await redisClient
-            .set("sports:events_list", result, 60)
+            .set("sports:events_list", result, 120)
             .catch(() => {});
           return result;
         }

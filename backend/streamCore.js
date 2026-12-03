@@ -34,13 +34,31 @@ const CONFIG = {
 let _cachedAgent = null;
 let _cachedProxyUrl = null;
 const _sessionAgentPool = new Map(); // effectiveProxyUrl -> https.Agent with persistent Keep-Alive
-let _currentStickySession = Math.floor(Math.random() * 8000) + 1000;
+let _currentStickySession = 10999;
+
+const STICKY_WINDOW_MS = Math.max(
+  60 * 1000,
+  (parseInt(process.env.PROXY_STICKY_HOURS, 10) || 24) * 60 * 60 * 1000,
+);
+
+function getDailySessionBucket() {
+  return Math.floor(Date.now() / STICKY_WINDOW_MS);
+}
+
+function applyStickyWindow(rawSession) {
+  const slot = Math.abs(parseInt(rawSession, 10) || 10001);
+  const dayMod = getDailySessionBucket() % 900; // Deterministic 24h rotation across all PM2 workers
+  return (dayMod + 1) * 100000 + slot;
+}
 
 const _tableSessionMap = new Map();
 
 function getSessionForTable(tableId) {
-  if (!tableId) return _currentStickySession || 10001;
+  if (!tableId) return _currentStickySession || 10999;
   const tid = String(tableId);
+  if (_tableSessionMap.has(tid)) {
+    return _tableSessionMap.get(tid);
+  }
   const tableKeys = Object.keys(GAME_MAP);
   const idx = tableKeys.indexOf(tid);
   if (idx >= 0) {
@@ -58,7 +76,7 @@ function rotateTableSession(tableId, reason = "") {
   if (!tableId) return rotateStickySession(reason);
   const tid = String(tableId);
   const current = getSessionForTable(tid);
-  const next = current + 100;
+  const next = current + 1000;
   _tableSessionMap.set(tid, next);
   console.log(
     `[StreamCore] 🔄 Rotated sticky session for table ${tid}: #${current} -> #${next} (Reason: ${reason || "table rotation"})`,
@@ -68,13 +86,22 @@ function rotateTableSession(tableId, reason = "") {
 
 function getEffectiveProxyUrl(proxyUrlStr, sessionOverride = null) {
   if (!proxyUrlStr) return null;
-  // Map Webshare residential proxy to Indian 8-Hour Sticky Residential Sessions
+  // Map Webshare residential proxy to Indian 24-Hour Sticky Residential Sessions (auto-rotates every 24h)
   if (proxyUrlStr.includes("webshare.io")) {
-    const session = sessionOverride || _currentStickySession || 10001;
-    return proxyUrlStr.replace(
-      /bbmraujs(?:-in)?(?:-rotate)?(?:-[\w\d]+)?/,
-      `bbmraujs-in-${session}`,
-    );
+    const rawSession = sessionOverride || _currentStickySession || 10999;
+    const stickySession = applyStickyWindow(rawSession);
+    try {
+      const u = new URL(proxyUrlStr);
+      const baseUser =
+        u.username.replace(/(?:-in(?:-[\w\d]+)?|-rotate)$/i, "") || u.username;
+      u.username = `${baseUser}-in-${stickySession}`;
+      return u.toString();
+    } catch (_) {
+      return proxyUrlStr.replace(
+        /bbmraujs(?:-in)?(?:-rotate)?(?:-[\w\d]+)?/,
+        `bbmraujs-in-${stickySession}`,
+      );
+    }
   }
   return proxyUrlStr;
 }
@@ -203,6 +230,14 @@ function getProxyAgent(proxyUrlStr, sessionOverride = null) {
     connectReq.end();
   };
 
+  if (_sessionAgentPool.size >= 60) {
+    const oldestKey = _sessionAgentPool.keys().next().value;
+    const oldestAgent = _sessionAgentPool.get(oldestKey);
+    _sessionAgentPool.delete(oldestKey);
+    try {
+      oldestAgent?.destroy();
+    } catch (_) {}
+  }
   _sessionAgentPool.set(effectiveProxyUrl, agent);
   if (!sessionOverride) {
     _cachedAgent = agent;
@@ -778,8 +813,9 @@ async function getAuthToken(providerKey = "cbtf", forceRefresh = false, targetAc
   const provider = PROVIDERS[providerKey] || PROVIDERS.cbtf;
   const acc = targetAccount || provider.accounts[0];
   const accUser = acc?.user || "default";
-  const cacheKey = `${providerKey}:${accUser}`;
-  const redisAuthKey = `auth:${providerKey}:${accUser}`;
+  const dayBucketMod = getDailySessionBucket() % 900;
+  const cacheKey = `${providerKey}:${accUser}:d${dayBucketMod}`;
+  const redisAuthKey = `auth:${providerKey}:${accUser}:d${dayBucketMod}`;
   const accountSession = acc?.session || _currentStickySession;
 
   // 1. Check local in-memory cache
@@ -2103,6 +2139,7 @@ try {
 // Decouples lightweight /ping token renewal from WatchLink/HTML renewal to stop proxy storms.
 // ============================================================================
 let _harvesterRunning = false;
+const _harvesterFailCooldown = new Map();
 
 async function prewarmAllTables() {
   if (_harvesterRunning) return;
@@ -2122,22 +2159,29 @@ async function prewarmAllTables() {
       streamProxy = require("./streamProxy");
     } catch (_) {}
 
-    // Prioritize tables that have active viewers right now so live streams never wait
-    const prioritizedIds = [...tableIds];
+    // Bandwidth Saver: ONLY warm/renew tables that have active viewers right now.
+    // Idle tables with 0 viewers consume 0 proxy requests & 0 MB!
+    let activeIds = [];
     if (streamProxy && typeof streamProxy.isTableActive === "function") {
-      const activeSet = new Set();
-      await Promise.all(
-        tableIds.map(async (id) => {
-          if (await streamProxy.isTableActive(id).catch(() => false)) {
-            activeSet.add(id);
-          }
-        }),
+      const checks = await Promise.all(
+        tableIds.map(async (id) =>
+          (await streamProxy.isTableActive(id).catch(() => false)) ? id : null,
+        ),
       );
-      prioritizedIds.sort((a, b) => (activeSet.has(b) ? 1 : 0) - (activeSet.has(a) ? 1 : 0));
+      activeIds = checks.filter(Boolean);
     }
 
-    for (const tableId of prioritizedIds) {
+    if (activeIds.length === 0) {
+      return;
+    }
+
+    for (const tableId of activeIds) {
       try {
+        const lastFailAt = _harvesterFailCooldown.get(tableId) || 0;
+        if (Date.now() - lastFailAt < 30000) {
+          continue;
+        }
+
         const now = Date.now();
         const [watchData, htmlObj, tokenObj] = await Promise.all([
           redisClient.get(`watchlink:${tableId}`).catch(() => null),
@@ -2172,28 +2216,36 @@ async function prewarmAllTables() {
         ) {
           // Fast path: WatchLink + HTML are healthy; ONLY renew play token via lightweight 2-step /ping!
           console.log(
-            `[Harvester Daemon] 🔑 Lightweight token renewal for ${tableId} (${GAME_MAP[tableId]?.name}) [Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]`,
+            `[Harvester Daemon] 🔑 Lightweight token renewal for active table ${tableId} (${GAME_MAP[tableId]?.name}) [Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]`,
           );
-          await streamProxy.renewTableTokenOnly(tableId);
+          const ok = await streamProxy.renewTableTokenOnly(tableId);
+          if (!ok) {
+            _harvesterFailCooldown.set(tableId, Date.now());
+          }
           await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 400)));
           continue;
         }
 
-        // Full warm only when WatchLink or HTML is genuinely missing/expiring (<60s)
+        // Full warm only when WatchLink or HTML is genuinely missing/expiring (<60s) on an active table
         console.log(
-          `[Harvester Daemon] 🎯 Pre-warming table ${tableId} (${GAME_MAP[tableId]?.name}) [Watch left: ${Math.max(0, Math.round(watchRemainingMs / 1000))}s, Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]...`,
+          `[Harvester Daemon] 🎯 Pre-warming active table ${tableId} (${GAME_MAP[tableId]?.name}) [Watch left: ${Math.max(0, Math.round(watchRemainingMs / 1000))}s, Token left: ${Math.max(0, Math.round(remainingTokenMs / 1000))}s]...`,
         );
 
+        let warmed = true;
         if (streamProxy && typeof streamProxy.warmCasinoTable === "function") {
-          await streamProxy.warmCasinoTable(tableId, false);
+          warmed = await streamProxy.warmCasinoTable(tableId, false);
         } else {
           await getWatchUrl(tableId, { forceFresh: false });
+        }
+        if (!warmed) {
+          _harvesterFailCooldown.set(tableId, Date.now());
         }
 
         // Natural human browsing delay (2.0s + 500ms jitter)
         const delay = 2000 + Math.floor(Math.random() * 500);
         await new Promise((r) => setTimeout(r, delay));
       } catch (err) {
+        _harvesterFailCooldown.set(tableId, Date.now());
         console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
       }
     }
