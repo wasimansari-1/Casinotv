@@ -34,26 +34,31 @@ const CONFIG = {
 let _cachedAgent = null;
 let _cachedProxyUrl = null;
 const _sessionAgentPool = new Map(); // effectiveProxyUrl -> https.Agent with persistent Keep-Alive
-let _currentStickySession = Math.floor(Math.random() * 8000) + 1000;
+const STICKY_IP_POOL_SIZE = 18;
+let _currentStickySession = 10018;
 
 const _tableSessionMap = new Map();
-const DAY_MS = 24 * 60 * 60 * 1000;
+const STICKY_WINDOW_MS = Math.max(
+  60 * 1000,
+  (parseInt(process.env.PROXY_STICKY_HOURS, 10) || 24) * 60 * 60 * 1000,
+);
 
 function getDailyStickyBucket() {
-  // Deterministic 24-hour bucket shared across all PM2 workers (rotates once every 24 hours)
-  return Math.floor(Date.now() / DAY_MS) % 90;
+  // Deterministic 24-hour bucket shared across all PM2 workers (rotates all 18 IPs once every 24 hours)
+  return Math.floor(Date.now() / STICKY_WINDOW_MS) % 90;
 }
 
 function get24hStickySession(rawSession) {
   const base = Math.abs(parseInt(rawSession, 10) || 10001);
   const bucket = getDailyStickyBucket();
-  const slot = base % 10000;
-  // Always 6 digits (100000..999999), preserving 1:1 per-table/account isolation while rotating every 24h
+  const rawSlot = base % 10000 || 1;
+  const slot = ((rawSlot - 1) % STICKY_IP_POOL_SIZE) + 1;
+  // Strictly 18 fixed 6-digit sticky sessions per 24h bucket (100001..990018); auto-rotates to 18 new IPs after 24h
   return 100000 + bucket * 10000 + slot;
 }
 
 function getSessionForTable(tableId) {
-  if (!tableId) return _currentStickySession || 10001;
+  if (!tableId) return _currentStickySession;
   const tid = String(tableId);
   if (_tableSessionMap.has(tid)) {
     return _tableSessionMap.get(tid);
@@ -61,26 +66,39 @@ function getSessionForTable(tableId) {
   const tableKeys = Object.keys(GAME_MAP);
   const idx = tableKeys.indexOf(tid);
   if (idx >= 0) {
-    return 10001 + idx; // 10001 to 10017 (Strict 1:1 mapped to each live dealer table)
+    return 10001 + (idx % STICKY_IP_POOL_SIZE); // 10001..10017 (Strict 1:1 mapped to 17 casino tables)
   }
   let hash = 0;
   for (let i = 0; i < tid.length; i++) {
     hash = (hash << 5) - hash + tid.charCodeAt(i);
     hash |= 0;
   }
-  return 10050 + (Math.abs(hash) % 500);
+  return 10001 + (Math.abs(hash) % STICKY_IP_POOL_SIZE); // Strictly within the same 18 sticky IPs
 }
 
 function rotateTableSession(tableId, reason = "") {
   if (!tableId) return rotateStickySession(reason);
   const tid = String(tableId);
   const current = getSessionForTable(tid);
-  const next = current >= 10900 ? (current % 100) + 10001 : current + 100;
-  _tableSessionMap.set(tid, next);
+  // Keep the 24h sticky IP locked (no mid-day IP churn); only recycle stale keep-alive socket for this session
+  const proxyUrl =
+    process.env.UPSTREAM_PROXY_URL ||
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY;
+  if (proxyUrl) {
+    const eff = getEffectiveProxyUrl(proxyUrl, current);
+    const staleAgent = _sessionAgentPool.get(eff);
+    if (staleAgent) {
+      _sessionAgentPool.delete(eff);
+      try {
+        staleAgent.destroy();
+      } catch (_) {}
+    }
+  }
   console.log(
-    `[StreamCore] 🔄 Rotated sticky session for table ${tid}: #${current} -> #${next} (Reason: ${reason || "table rotation"})`,
+    `[StreamCore] 🔒 Kept 24h sticky IP for ${tid} on slot #${current} (recycled socket only; reason: ${reason || "table refresh"})`,
   );
-  return next;
+  return current;
 }
 
 function getEffectiveProxyUrl(proxyUrlStr, sessionOverride = null) {
@@ -131,17 +149,16 @@ function rotateStickySession(reason = "") {
     reason.includes("503") ||
     reason.includes("status") ||
     reason.includes("blocked");
-  // Cooldown: 500ms for urgent 502/blocked errors, 10s for routine rotations
   const minInterval = isUrgent ? 500 : 10000;
   if (now - _lastRotateTime < minInterval) {
     return _currentStickySession;
   }
   _lastRotateTime = now;
-  const oldSession = _currentStickySession;
-  _currentStickySession = Math.floor(Math.random() * 8000) + 1000;
+  // Keep default session locked inside the 18-IP 24h sticky pool; only drop stale TCP sockets
+  _currentStickySession = 10018;
   resetProxyAgent();
   console.log(
-    `[StreamCore] 🔄 Rotated sticky residential proxy session from #${oldSession} -> #${_currentStickySession} (Reason: ${reason || "unspecified"})`,
+    `[StreamCore] 🔒 Kept 24h sticky proxy pool fixed (slot #${_currentStickySession}; recycled sockets for: ${reason || "unspecified"})`,
   );
   return _currentStickySession;
 }
@@ -1670,13 +1687,11 @@ async function getWatchUrl(eventId, options = {}) {
                   ) {
                     const oldSession = tableSession;
                     const oldUser = targetAcc?.user;
-                    const nextSession = Math.floor(Math.random() * 8000) + 1000;
-                    if (targetAcc) targetAcc.session = nextSession;
                     const errDayBucket = getDailyStickyBucket();
                     _accountTokenCache.delete(`${provKey}:${oldUser}:d${errDayBucket}`);
                     await redisClient.del(`auth:${provKey}:${oldUser}:d${errDayBucket}`).catch(() => {});
 
-                    // Smart Brain: Only switch if backup account exists; NEVER re-login loop on a single-account provider!
+                    // Smart Brain: Only switch if backup account exists; keep proxy strictly within the 18 fixed 24h sticky IPs!
                     rotateTableAccount(eventId);
                     attemptOffset++;
                     const nextAcc = getAccountForTable(eventId, provKey, attemptOffset);
@@ -1686,7 +1701,7 @@ async function getWatchUrl(eventId, options = {}) {
                     }
                     console.warn(`[Smart Brain Failover] ⚡ IP/Viewer blocked on ${oldUser} (session #${oldSession}). Switching table ${eventId} to backup account ${nextAcc.user}!`);
                     targetAcc = nextAcc;
-                    tableSession = targetAcc?.session || nextSession;
+                    tableSession = targetAcc?.session || getSessionForTable(eventId);
                     token = await getAuthToken(provKey, true, targetAcc);
                     if (attempt < maxRetries) {
                       await new Promise((r) => setTimeout(r, 1500));
