@@ -13,6 +13,7 @@ const {
   getJwtExpiryMs,
   getWatchUrl,
   invalidateWatchUrl,
+  getSessionForTable,
   rotateTableSession,
   rotateTableAccount,
   getSportsWatchUrl,
@@ -271,10 +272,15 @@ function injectLiveTokenIntoHtml(html, eventId) {
 }
 
 // Safe 2-Step Platin Handshake (Matches real browser behavior: never mixes init:true + token:true to avoid 403/viewer_ip_blocked)
-async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session, sid }) {
+async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session, sid, eventId = "" }) {
   if (!targetUrl) return null;
   const origin = new URL(targetUrl).origin;
-  const doPost = async (bodyObj) => {
+  const effectiveSession = session || (eventId ? getSessionForTable(eventId) : null);
+  const proxyUrl =
+    process.env.UPSTREAM_PROXY_URL ||
+    process.env.HTTPS_PROXY ||
+    process.env.HTTP_PROXY;
+  const doPost = async (bodyObj, stepLabel) => {
     const body = JSON.stringify(bodyObj);
     const headers = {
       "Content-Type": "application/json",
@@ -287,11 +293,24 @@ async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session
       "Sec-Fetch-Mode": "cors",
       "Sec-Fetch-Site": "same-origin",
     };
-    const res = session
-      ? await proxyFetch(targetUrl, { method: "POST", session, headers, body, timeout: 6000 }).catch(() => null)
+    const res = (effectiveSession || proxyUrl)
+      ? await proxyFetch(targetUrl, { method: "POST", session: effectiveSession, headers, body, timeout: 6000 }).catch((e) => {
+          console.warn(`[Platin Ping] [${eventId || "?"}] ${stepLabel} proxy error (slot #${effectiveSession || "default"}): ${e.message}`);
+          return null;
+        })
       : await directFetch(targetUrl, { method: "POST", headers, body, timeout: 4000 }).catch(() => null);
-    if (!res || !res.ok) return null;
-    return res.json().catch(() => null);
+    if (!res) return null;
+    const rawText = await res.text().catch(() => "");
+    if (!res.ok) {
+      console.warn(`[Platin Ping] [${eventId || "?"}] ${stepLabel} HTTP ${res.status} (slot #${effectiveSession || "default"}): ${rawText.slice(0, 160)}`);
+      return null;
+    }
+    try {
+      return JSON.parse(rawText);
+    } catch (_) {
+      console.warn(`[Platin Ping] [${eventId || "?"}] ${stepLabel} non-JSON response: ${rawText.slice(0, 120)}`);
+      return null;
+    }
   };
 
   // Step 1: init handshake
@@ -302,8 +321,13 @@ async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session
     page: providerOrigin,
     tz: "Asia/Kolkata",
     tzo: 330,
-  });
-  if (!pingData || pingData.stop) return pingData;
+  }, "STEP1");
+  if (!pingData || pingData.stop || pingData.maintenance) {
+    if (pingData && (pingData.stop || pingData.maintenance)) {
+      console.warn(`[Platin Ping] [${eventId || "?"}] STEP1 stopped/maintenance (slot #${effectiveSession || "default"}):`, JSON.stringify({ stop: pingData.stop, state: pingData.state, maintenance: pingData.maintenance, error: pingData.token_error || pingData.error || null }));
+    }
+    return pingData;
+  }
 
   // Step 2: request token cleanly if Step 1 did not already include it
   if (!pingData.token) {
@@ -315,8 +339,11 @@ async function performTwoStepPing({ targetUrl, watchUrl, providerOrigin, session
       page: providerOrigin,
       tz: "Asia/Kolkata",
       tzo: 330,
-    });
+    }, "STEP2");
     if (step2 && step2.token) {
+      pingData = { ...pingData, ...step2 };
+    } else if (step2) {
+      console.warn(`[Platin Ping] [${eventId || "?"}] STEP2 missing token (slot #${effectiveSession || "default"}):`, JSON.stringify({ stop: step2.stop, state: step2.state, maintenance: step2.maintenance, token_error: step2.token_error || step2.error || null }));
       pingData = { ...pingData, ...step2 };
     }
   }
@@ -353,8 +380,9 @@ async function renewTableTokenOnly(eventId) {
       targetUrl,
       watchUrl: watchData.url,
       providerOrigin,
-      session: watchData.session || null,
+      session: watchData.session || getSessionForTable(eventId),
       sid: cfg.sid,
+      eventId,
     });
 
     if (!pingData || pingData.stop || !pingData.token || !pingData.wsUrl) {
@@ -446,7 +474,7 @@ async function warmCasinoTable(eventId, forceFresh = false) {
         ? watchData.origin
         : `${watchData.origin}/`
       : "https://nice444.com/";
-    const session = watchData.session || null;
+    const session = watchData.session || getSessionForTable(eventId);
 
     const proxyUrl =
       process.env.UPSTREAM_PROXY_URL ||
@@ -546,6 +574,7 @@ async function warmCasinoTable(eventId, forceFresh = false) {
               providerOrigin,
               session,
               sid: cfg.sid,
+              eventId,
             });
             if (pingData && pingData.token && pingData.wsUrl) {
               const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
@@ -590,7 +619,9 @@ async function warmCasinoTable(eventId, forceFresh = false) {
               );
             }
           }
-        } catch (_) {}
+        } catch (pingErr) {
+          console.warn(`[Stream Warmer] Ping pre-warm error for ${eventId}:`, pingErr.message);
+        }
       }
 
       // Broadcast warmed state across entire Pub/Sub cluster tree in <1ms
@@ -602,7 +633,7 @@ async function warmCasinoTable(eventId, forceFresh = false) {
         })
         .catch(() => {});
 
-      return true;
+      return Boolean(syncedTokenPayload);
     }
   } catch (err) {
     console.warn(`[Stream Warmer] Notice for table ${eventId}:`, err.message);
@@ -1255,7 +1286,7 @@ router.get("/player/:eventId", async (req, res) => {
             ? watchData.origin
             : `${watchData.origin}/`
           : "https://casino.nice444.com/";
-        const session = watchData.session || null;
+        const session = watchData.session || getSessionForTable(eventId);
 
         const proxyUrl =
           process.env.UPSTREAM_PROXY_URL ||
@@ -1364,6 +1395,7 @@ router.get("/player/:eventId", async (req, res) => {
                 providerOrigin: referer,
                 session,
                 sid: cfg.sid,
+                eventId,
               });
 
               if (data && data.token && data.wsUrl) {
@@ -1637,7 +1669,7 @@ function getPatchedPlayerJs() {
   // 3. Neutralize 'The table didn\'t open. Please refresh the page.' (variable l) and premature black screen
   text = text.replace(
     /if\(!p\.ready\)throw new Error\(l\);/g,
-    'if(!p.ready){p.ready=!0;if(!p.streamId)p.streamId=(t&&t.streamId)||"GAME30";if(!p.wsUrl)p.wsUrl="wss://livecdnplatin.com/UNIVERSE-GE/websocket";}',
+    'if(!p.ready){p.ready=!0;if(!p.streamId)p.streamId=(t&&t.streamId)||"GAME10";if(!p.wsUrl)p.wsUrl="wss://livecdnplatin.com/UNIVERSE-GE/websocket";}',
   );
   text = text.replace(
     /g\.say\(l,!0\)/g,
@@ -2032,17 +2064,18 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
         process.env.HTTP_PROXY;
       const proxySession = req.query.session
         ? parseInt(req.query.session, 10)
-        : null;
+        : (eventId ? getSessionForTable(eventId) : null);
       const isPlatin = targetUrl.includes("livecdnplatin.com");
 
       let pingResData = null;
-      if (isInit && req.body?.token && (proxyUrl || isPlatin)) {
+      if ((isInit || isTokenReq) && (proxyUrl || isPlatin)) {
         pingResData = await performTwoStepPing({
           targetUrl,
           watchUrl: decodedWatchUrl,
           providerOrigin: pageOrigin,
           session: proxySession,
           sid: req.body?.sid,
+          eventId,
         });
       } else {
         let upstreamRes = null;
