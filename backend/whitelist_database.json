@@ -129,7 +129,7 @@
   "customMessages": [],
   "globalCustomMessage": {
     "heading": "Protected CSTV Broadcast Notice",
-    "message": "This live broadcast is protected by CSTV Master Guard. Unauthorized broadcasting on this domain is strictly prohibited. Contact WhatsApp: +63 945 146 9623",
+    "message": "This live broadcast is protected by CSTV Master Guard. Unauthorized broadcasting on this domain is strictly prohibited.",
     "active": false,
     "updatedAt": "2026-11-27T13:43:02.210Z"
   },

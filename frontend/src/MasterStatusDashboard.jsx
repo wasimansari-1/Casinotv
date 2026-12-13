@@ -69,7 +69,7 @@ export default function MasterStatusDashboard({ onBack, onNavigateWhitelist }) {
   const [selectedDomainForMsg, setSelectedDomainForMsg] = useState('');
   const [customHeading, setCustomHeading] = useState('ACCESS RESTRICTED: UNAUTHORIZED REQUEST');
   const [customBody, setCustomBody] = useState(
-    'This API and live feed is protected by CSTV Master Guard. Unauthorized access or scraping is strictly prohibited.\nContact Integration Support WhatsApp: +63 945 146 9623 / +63 915 922 4695'
+    'This API and live feed is protected by CSTV Master Guard. Unauthorized access or scraping is strictly prohibited.'
   );
   const [savingMsg, setSavingMsg] = useState(false);
   const [actionStatus, setActionStatus] = useState({ type: '', text: '' });
@@ -79,17 +79,17 @@ export default function MasterStatusDashboard({ onBack, onNavigateWhitelist }) {
     {
       title: 'Copyright & Stolen Feed Warning',
       heading: 'CRITICAL ACCESS TERMINATION: STOLEN FEED',
-      body: 'WARNING: This API and live stream is proprietary to CSTV Master Guard. Unauthorized proxying, framing or rate scraping has been detected and logged.\nCease and desist immediately.\nWhatsApp Support: +63 945 146 9623'
+      body: 'WARNING: This API and live stream is proprietary to CSTV Master Guard. Unauthorized proxying, framing or rate scraping has been detected and logged.\nCease and desist immediately.'
     },
     {
       title: 'Commercial Whitelist Required',
       heading: 'STREAM & API ACCESS SUSPENDED: LICENSE REQUIRED',
-      body: 'Notice: This operator endpoint requires verified domain authorization. Your origin or IP is not enrolled in the authorized network.\nTo whitelist your operator platform, contact our integration desk:\nWhatsApp: +63 945 146 9623'
+      body: 'Notice: This operator endpoint requires verified domain authorization. Your origin or IP is not enrolled in the authorized network.\nTo whitelist your operator platform, contact your stream administrator.'
     },
     {
       title: 'Competitor Blacklist Takeover',
       heading: 'ACCESS PERMANENTLY BLOCKED',
-      body: 'Access permanently prohibited for this caller under CSTV Anti-Theft Security Policy.\nAll media and rate tunnels severed.\nOfficial Admin Desk WhatsApp: +63 945 146 9623'
+      body: 'Access permanently prohibited for this caller under CSTV Anti-Theft Security Policy.\nAll media and rate tunnels severed.'
     }
   ];
 
@@ -300,7 +300,7 @@ export default function MasterStatusDashboard({ onBack, onNavigateWhitelist }) {
     } else {
       setCustomHeading('ACCESS RESTRICTED: UNAUTHORIZED REQUEST');
       setCustomBody(
-        `This API and live feed is protected by CSTV Master Guard. Unauthorized broadcasting on "${domain || 'your domain'}" is strictly forbidden.\nAll media and rate tunnels severed.\nSupport WhatsApp: +63 945 146 9623`
+        `This API and live feed is protected by CSTV Master Guard. Unauthorized broadcasting on "${domain || 'your domain'}" is strictly forbidden.\nAll media and rate tunnels severed.`
       );
     }
     setMsgModalOpen(true);
@@ -1439,8 +1439,7 @@ export default function MasterStatusDashboard({ onBack, onNavigateWhitelist }) {
   error: true,
   blocked: true,
   heading: customHeading,
-  message: customBody.split('\n')[0],
-  contact: 'WhatsApp: +63 945 146 9623'
+  message: customBody.split('\n')[0]
 }, null, 2)}
               </pre>
             </div>

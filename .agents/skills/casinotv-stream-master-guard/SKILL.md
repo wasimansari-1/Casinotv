@@ -1,6 +1,6 @@
 ---
 name: casinotv-stream-master-guard
-description: "Production guide and reference for CSTV Live Stream Proxy & Anti-Theft Guard Engine. Covers zero-latency Casino TV (17 tables) and Sports TV (Cricket, Soccer, Tennis) streaming, Betfair ID resolution, upstream session stickiness and proxy rotation, Master Guard anti-theft domain & IP whitelisting (/master dashboard, ID: Igwasim, Pass: Asdf123#), blocking new-tab/Postman bypass, and emergency admin contact routing (+63 945 146 9623, +63 915 922 4695)."
+description: "Production guide and reference for CSTV Live Stream Proxy & Anti-Theft Guard Engine. Covers zero-latency Casino TV (17 tables) and Sports TV (Cricket, Soccer, Tennis) streaming, Betfair ID resolution, upstream session stickiness and proxy rotation, Master Guard anti-theft domain & IP whitelisting (/master dashboard, ID: Igwasim, Pass: Asdf123#), and blocking new-tab/Postman bypass."
 license: MIT
 metadata:
   author: Antigravity
@@ -44,8 +44,7 @@ Comprehensive reference and operational runbook for the zero-latency Casino TV &
 |  * Separate Granular Permission: Casino TV vs. Sports TV                 |
 |                                                                          |
 |  Unauthorized Attempt? -> HTTP 403 Forbidden Screen                      |
-|  Displays "DOMAIN NOT WHITELISTED" + Admin Contacts:                     |
-|    +63 945 146 9623 / +63 915 922 4695 (WhatsApp & Call)               |
+|  Displays "DOMAIN NOT WHITELISTED" Notice Only                           |
 +--------------------------------------------------------------------------+
                                     |
                                     | Access Granted (0ms)
@@ -97,10 +96,6 @@ Comprehensive reference and operational runbook for the zero-latency Casino TV &
      > **`DOMAIN NOT WHITELISTED FOR SPORTS TV`**
    - If a domain is not in the whitelist at all, it returns:
      > **`DOMAIN NOT WHITELISTED`**
-4. **Emergency Admin Contact Routing on Block Screen:**
-   The 403 Forbidden screen displays high-contrast, prominent contact cards with direct WhatsApp and Call links:
-   - **Admin Contact 1:** `+63 945 146 9623` (`https://wa.me/639451469623` / `tel:+639451469623`)
-   - **Admin Contact 2:** `+63 915 922 4695` (`https://wa.me/639159224695` / `tel:+639159224695`)
 
 ---
 
