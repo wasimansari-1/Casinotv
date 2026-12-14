@@ -36,6 +36,7 @@ const DEFAULT_DOMAINS = [
 ];
 
 const whitelistMap = new Map();
+const partnersMap = new Map();
 const auditLogs = [];
 let enforceWhitelist = true;
 let allowDirectAccess = false; // Strict Anti-Theft: Direct address bar / New tab / Postman blocked by default
@@ -100,14 +101,24 @@ function getCustomMessageForDomain(domain) {
   return getCustomMessageForTarget(domain, null);
 }
 
+function findActivePartner(ip) {
+  if (!ip) return null;
+  const clean = String(ip).trim().replace(/^::ffff:/, '');
+  const entry = partnersMap.get(clean);
+  if (entry && entry.status === 'active') return entry;
+  return null;
+}
+
 // 1. Save Permanently to Local Disk Database (whitelist_database.json)
 function saveToDisk() {
   try {
     const list = Array.from(whitelistMap.values());
+    const partnersList = Array.from(partnersMap.values());
     const customList = Array.from(customMessagesMap.values());
     const payload = {
       settings: { enforceWhitelist, allowDirectAccess },
       domains: list,
+      partners: partnersList,
       customMessages: customList,
       globalCustomMessage,
       updatedAt: new Date().toISOString()
@@ -132,6 +143,12 @@ function loadFromDisk() {
         whitelistMap.clear();
         for (const item of data.domains) {
           whitelistMap.set(item.domain.toLowerCase(), item);
+        }
+      }
+      if (Array.isArray(data.partners)) {
+        partnersMap.clear();
+        for (const p of data.partners) {
+          if (p && p.ip) partnersMap.set(String(p.ip).trim(), p);
         }
       }
       if (Array.isArray(data.customMessages)) {
@@ -175,8 +192,10 @@ async function syncToRedis() {
   saveToDisk();
   try {
     const list = Array.from(whitelistMap.values());
+    const partnersList = Array.from(partnersMap.values());
     const customList = Array.from(customMessagesMap.values());
     await redisClient.set('cstv:security:domains', JSON.stringify(list));
+    await redisClient.set('cstv:security:partners', JSON.stringify(partnersList));
     await redisClient.set('cstv:security:settings', JSON.stringify({ enforceWhitelist, allowDirectAccess }));
     await redisClient.set('cstv:security:custom_messages', JSON.stringify({ customList, globalCustomMessage }));
   } catch (e) {
@@ -193,6 +212,16 @@ async function initWhitelist() {
       if (Array.isArray(list) && list.length > 0) {
         for (const item of list) {
           whitelistMap.set(item.domain.toLowerCase(), item);
+        }
+      }
+    }
+
+    const redisPartners = await redisClient.get('cstv:security:partners');
+    if (redisPartners) {
+      const pList = typeof redisPartners === 'string' ? JSON.parse(redisPartners) : redisPartners;
+      if (Array.isArray(pList)) {
+        for (const p of pList) {
+          if (p && p.ip) partnersMap.set(String(p.ip).trim(), p);
         }
       }
     }
@@ -344,6 +373,11 @@ function verifyWebSocketAccess(req) {
     return true;
   }
 
+  // Become-a-Partner Full Stream Provider Access
+  if (clientIp && findActivePartner(clientIp)) {
+    return true;
+  }
+
   // Allow self origin
   if (domain === 'cstv.chimneysolutions.info' || domain === 'chimneysolutions.info' || domain === 'localhost' || domain === '127.0.0.1') {
     return true;
@@ -406,6 +440,15 @@ async function verifyAccess(req, streamType = 'casino') {
   const isLocalhost = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === 'localhost' || req.hostname === 'localhost' || req.hostname === '127.0.0.1';
   if (isLocalhost) {
     return { allowed: true, domain: 'localhost' };
+  }
+
+  // Become-a-Partner Server IP: Grants 100% FULL ACCESS (Casino TV + Sports TV + Proxy/API)
+  const partnerEntry = clientIp ? findActivePartner(clientIp) : null;
+  if (partnerEntry) {
+    partnerEntry.hitCount = (partnerEntry.hitCount || 0) + 1;
+    partnerEntry.lastAccess = new Date().toISOString();
+    logAttempt(`Partner:${clientIp}`, clientIp, streamType, streamId, 'ALLOWED', 'Become-a-Partner full access granted');
+    return { allowed: true, domain: `partner:${clientIp}`, isPartner: true };
   }
 
   // Block automated API tools (Postman, curl, insomnia, python-requests, etc.)
@@ -1607,6 +1650,50 @@ router.post('/api/master/settings', requireMasterAuth, async (req, res) => {
   if (req.body.allowDirectAccess !== undefined) allowDirectAccess = Boolean(req.body.allowDirectAccess);
   await syncToRedis();
   res.json({ success: true, enforceWhitelist, allowDirectAccess });
+});
+
+// 12B. Become a Partner (Full Stream Provider Access for Partner Server IPs)
+router.get('/api/master/partners', requireMasterAuth, (req, res) => {
+  const list = Array.from(partnersMap.values()).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  res.json({ success: true, count: list.length, partners: list });
+});
+
+router.post('/api/master/partners', requireMasterAuth, async (req, res) => {
+  const { ip, name, note } = req.body || {};
+  if (!ip) return res.status(400).json({ success: false, error: 'Partner Server IP is required' });
+  const cleanIp = String(ip).trim().replace(/^::ffff:/, '');
+  const existing = partnersMap.get(cleanIp);
+  const entry = {
+    ip: cleanIp,
+    name: (name || existing?.name || `Partner-${cleanIp}`).trim(),
+    note: (note || existing?.note || 'Full CSTV Stream Provider Access').trim(),
+    casino: true,
+    sports: true,
+    fullAccess: true,
+    status: 'active',
+    hitCount: existing?.hitCount || 0,
+    lastAccess: existing?.lastAccess || null,
+    createdAt: existing?.createdAt || new Date().toISOString()
+  };
+  partnersMap.set(cleanIp, entry);
+  await syncToRedis();
+  res.json({ success: true, partner: entry });
+});
+
+router.post('/api/master/partners/:ip/toggle', requireMasterAuth, async (req, res) => {
+  const cleanIp = String(req.params.ip || '').trim().replace(/^::ffff:/, '');
+  const entry = partnersMap.get(cleanIp);
+  if (!entry) return res.status(404).json({ success: false, error: 'Partner IP not found' });
+  entry.status = entry.status === 'active' ? 'blocked' : 'active';
+  await syncToRedis();
+  res.json({ success: true, partner: entry });
+});
+
+router.delete('/api/master/partners/:ip', requireMasterAuth, async (req, res) => {
+  const cleanIp = String(req.params.ip || '').trim().replace(/^::ffff:/, '');
+  const deleted = partnersMap.delete(cleanIp);
+  await syncToRedis();
+  res.json({ success: true, deleted });
 });
 
 // 13. Route Handlers for /status and /master/status

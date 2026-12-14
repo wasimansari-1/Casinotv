@@ -46,6 +46,10 @@ export default function MasterAdmin({ onBack, onNavigateStatus }) {
     allowDirectAccess: true
   });
   const [domains, setDomains] = useState([]);
+  const [partners, setPartners] = useState([]);
+  const [partnerIp, setPartnerIp] = useState('');
+  const [partnerLabel, setPartnerLabel] = useState('');
+  const [addingPartner, setAddingPartner] = useState(false);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -121,6 +125,13 @@ export default function MasterAdmin({ onBack, onNavigateStatus }) {
         setDomains(domData.domains);
       }
 
+      // Become a Partner IPs
+      const partRes = await fetch('/api/master/partners', { headers });
+      const partData = await partRes.json();
+      if (partData.success) {
+        setPartners(partData.partners || []);
+      }
+
       // Logs
       const logsRes = await fetch('/api/master/logs', { headers });
       const logsData = await logsRes.json();
@@ -183,6 +194,57 @@ export default function MasterAdmin({ onBack, onNavigateStatus }) {
     } finally {
       setAddingLoading(false);
     }
+  };
+
+  const handleAddPartner = async (e) => {
+    e.preventDefault();
+    if (!partnerIp.trim()) return;
+    setAddingPartner(true);
+    try {
+      const res = await fetch('/api/master/partners', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          ip: partnerIp.trim(),
+          name: partnerLabel.trim() || undefined
+        })
+      });
+      const data = await res.json();
+      if (data.success) {
+        setActionMsg({
+          type: 'success',
+          text: `✓ Become a Partner enabled for IP ${data.partner.ip} (Full Casino TV + Sports TV Provider Access)`
+        });
+        setPartnerIp('');
+        setPartnerLabel('');
+        loadDashboardData();
+      } else {
+        setActionMsg({ type: 'error', text: data.error || 'Failed to add partner IP' });
+      }
+    } catch (err) {
+      setActionMsg({ type: 'error', text: 'Failed to add partner IP' });
+    } finally {
+      setAddingPartner(false);
+    }
+  };
+
+  const handleTogglePartner = async (ip) => {
+    await fetch(`/api/master/partners/${encodeURIComponent(ip)}/toggle`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    loadDashboardData();
+  };
+
+  const handleDeletePartner = async (ip) => {
+    await fetch(`/api/master/partners/${encodeURIComponent(ip)}`, {
+      method: 'DELETE',
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    loadDashboardData();
   };
 
   // Toggle Global Setting (Enforce / Direct Access)
@@ -479,6 +541,115 @@ export default function MasterAdmin({ onBack, onNavigateStatus }) {
             </div>
             <div className="text-2xl font-bold text-rose-400 font-mono">{stats.blockedAttempts}</div>
           </div>
+        </div>
+
+        {/* ------------------------------------------------------------- */}
+        {/* BECOME A PARTNER (FULL STREAM PROVIDER SERVER IP ACCESS)      */}
+        {/* ------------------------------------------------------------- */}
+        <div className="bg-slate-900/90 border-2 border-indigo-500/40 rounded-2xl p-5 shadow-2xl space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
+            <div className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-lg bg-indigo-500/20 text-indigo-400 flex items-center justify-center">
+                <Server className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white uppercase tracking-wider">
+                  Become a Partner (Full Stream Provider Access)
+                </h2>
+                <p className="text-[11px] text-slate-400">
+                  Add a Partner Server IP here to give it 100% FULL ACCESS to Casino TV &amp; Sports TV so it can act as an API Provider and whitelist its own client domains
+                </p>
+              </div>
+            </div>
+            <span className="px-2.5 py-1 rounded-full bg-indigo-500/20 text-indigo-300 text-xs font-bold">
+              {partners.length} Partners
+            </span>
+          </div>
+
+          <form onSubmit={handleAddPartner} className="grid grid-cols-1 md:grid-cols-12 gap-3">
+            <div className="md:col-span-5">
+              <input
+                type="text"
+                required
+                placeholder="Partner Server IP (e.g. 72.61.172.110)"
+                value={partnerIp}
+                onChange={(e) => setPartnerIp(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-white font-mono focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <input
+                type="text"
+                placeholder="Partner Name (e.g. UniverseAPI Provider)"
+                value={partnerLabel}
+                onChange={(e) => setPartnerLabel(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700/80 rounded-xl px-4 py-2.5 text-xs text-white focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="md:col-span-3">
+              <button
+                type="submit"
+                disabled={addingPartner}
+                className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition flex items-center justify-center gap-1.5"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{addingPartner ? 'Adding...' : 'Become a Partner'}</span>
+              </button>
+            </div>
+          </form>
+
+          {partners.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="text-slate-400 border-b border-slate-800 uppercase">
+                  <tr>
+                    <th className="py-2 px-2">Partner IP</th>
+                    <th className="py-2 px-2">Name</th>
+                    <th className="py-2 px-2">Access</th>
+                    <th className="py-2 px-2">Hits</th>
+                    <th className="py-2 px-2">Status</th>
+                    <th className="py-2 px-2 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {partners.map((p) => (
+                    <tr key={p.ip}>
+                      <td className="py-2 px-2 font-mono font-bold text-white">{p.ip}</td>
+                      <td className="py-2 px-2 text-slate-300">{p.name}</td>
+                      <td className="py-2 px-2">
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold text-[10px]">
+                          FULL TV PROVIDER
+                        </span>
+                      </td>
+                      <td className="py-2 px-2 font-mono">{p.hitCount || 0}</td>
+                      <td className="py-2 px-2">
+                        <button
+                          type="button"
+                          onClick={() => handleTogglePartner(p.ip)}
+                          className={`px-2 py-0.5 rounded font-bold text-[10px] uppercase ${
+                            p.status === 'active'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-rose-500/20 text-rose-300'
+                          }`}
+                        >
+                          {p.status}
+                        </button>
+                      </td>
+                      <td className="py-2 px-2 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePartner(p.ip)}
+                          className="p-1 rounded bg-rose-500/20 text-rose-300 hover:bg-rose-500/30"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* ------------------------------------------------------------- */}
