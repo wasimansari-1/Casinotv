@@ -177,13 +177,18 @@ bindCasinoTreePubSub();
 
 // Active Table Tracker: Tracks real viewer touch events per table to avoid blind batch warming
 const _activeTableTouches = new Map(); // eventId -> lastTouchTimestamp
+const _lastRedisTouchWrite = new Map(); // eventId -> lastRedisWriteTimestamp (throttle Redis writes)
 
 function recordTableTouch(eventId) {
   if (!eventId) return;
   const now = Date.now();
   _activeTableTouches.set(eventId, now);
-  // Persist touch in Redis (30-min TTL) to coordinate across all PM2 workers
-  redisClient.set(`active_table:${eventId}`, now, 1800).catch(() => {});
+  // Throttle Redis touch persistence to max once per 15s per table to protect Redis/CPU under heavy load
+  const lastWrite = _lastRedisTouchWrite.get(eventId) || 0;
+  if (now - lastWrite >= 15000) {
+    _lastRedisTouchWrite.set(eventId, now);
+    redisClient.set(`active_table:${eventId}`, now, 1800).catch(() => {});
+  }
 }
 
 async function isTableActive(eventId, maxAgeMs = 10 * 60 * 1000) {
@@ -358,8 +363,12 @@ async function renewTableTokenOnly(eventId) {
     });
 
     if (!pingData || pingData.stop || !pingData.token || !pingData.wsUrl) {
-      console.warn(`[Token Sentinel] Ping invalid/stopped for ${eventId}, refreshing full table cleanly...`);
-      return warmCasinoTable(eventId, true);
+      if (pingData && pingData.stop) {
+        console.warn(`[Token Sentinel] Upstream returned stop for ${eventId}, refreshing full table cleanly...`);
+        return warmCasinoTable(eventId, true);
+      }
+      // Upstream returned null/timeout/502: keep healthy 60m WatchLink & HTML intact instead of burning proxy quota!
+      return false;
     }
 
     const proxiedWs = getProxiedWsUrl(pingData.wsUrl);
@@ -1195,7 +1204,7 @@ router.get("/player/:eventId", async (req, res) => {
 
   if (!acquiredLock && !forceFresh) {
     console.log(`[Distributed Harvester] Another worker is currently pre-warming table ${eventId}. Waiting...`);
-    const unlocked = await redisClient.waitForLock(clusterLockKey, 12000, 200);
+    const unlocked = await redisClient.waitForLock(clusterLockKey, 5000, 200);
     if (unlocked) {
       const redisHtmlAfterWait = await redisClient.get(`html:${eventId}`);
       if (
@@ -1225,7 +1234,12 @@ router.get("/player/:eventId", async (req, res) => {
   // Deduplicate in-flight requests within the local node process
   if (inFlightPlayers.has(eventId)) {
     try {
-      const html = await inFlightPlayers.get(eventId);
+      const html = await Promise.race([
+        inFlightPlayers.get(eventId),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("In-flight player wait timeout (18s)")), 18000),
+        ),
+      ]);
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.setHeader("Permissions-Policy", "unload=*");
@@ -1238,7 +1252,7 @@ router.get("/player/:eventId", async (req, res) => {
   }
 
   const fetchTask = (async () => {
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
       try {
         console.log(
           `[Casino Player] Fetching player for ${eventId} (attempt ${attempt})`,
@@ -1432,8 +1446,18 @@ router.get("/player/:eventId", async (req, res) => {
   })();
 
   inFlightPlayers.set(eventId, fetchTask);
+  let timeoutHandle = null;
   try {
-    const html = await fetchTask;
+    // Hard 18s deadline so Nginx (60s) NEVER hits 504 Gateway Time-out when upstream stalls
+    const html = await Promise.race([
+      fetchTask,
+      new Promise((_, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error(`Player upstream fetch exceeded 18s hard limit for ${eventId}`)),
+          18000,
+        );
+      }),
+    ]);
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     res.setHeader("Permissions-Policy", "unload=*");
@@ -1443,7 +1467,7 @@ router.get("/player/:eventId", async (req, res) => {
     );
     return res.send(injectLiveTokenIntoHtml(html, eventId));
   } catch (err) {
-    // Resilient fallback: If upstream failed, serve previously cached HTML if available
+    // Resilient fallback: If upstream failed or timed out, serve previously cached HTML from RAM or Redis if available
     const stale = playerCache.get(`casino_${eventId}`);
     if (stale && stale.html && !stale.html.includes("Access blocked")) {
       console.log(
@@ -1459,12 +1483,29 @@ router.get("/player/:eventId", async (req, res) => {
       );
       return res.send(injectLiveTokenIntoHtml(stale.html, eventId));
     }
+    const redisStale = await redisClient.get(`html:${eventId}`).catch(() => null);
+    if (
+      redisStale &&
+      typeof redisStale === "string" &&
+      redisStale.includes("cfg") &&
+      !redisStale.includes("Access blocked")
+    ) {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+      res.setHeader("Permissions-Policy", "unload=*");
+      res.setHeader(
+        "Content-Security-Policy",
+        securityEngine.getFrameAncestorsCSP(),
+      );
+      return res.send(injectLiveTokenIntoHtml(redisStale, eventId));
+    }
 
     // Clean player fallback: Auto-retrying native loader matching Universe Studio (no synthetic error card)
     const nativeLoaderHtml = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live</title><style>html,body{height:100%;margin:0;background:#000}img{position:fixed;top:50%;left:50%;width:64px;height:64px;margin:-32px 0 0 -32px}</style><script>setTimeout(function(){location.reload();}, 3000);</script></head><body><img src="/api/stream/player-assets/loader.gif" alt=""></body></html>`;
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     return res.status(200).send(nativeLoaderHtml);
   } finally {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
     inFlightPlayers.delete(eventId);
     await redisClient.releaseLock(clusterLockKey).catch(() => {});
   }
@@ -2087,17 +2128,18 @@ router.post("/proxy-ping", express.json(), async (req, res) => {
         }
       }
 
-      // If upstream rejected the ticket or returned stop/no token, run full warmCasinoTable (updates watchUrl + HTML sid + token) with 15s cooldown!
-      if (!pingResData || pingResData.stop || (!pingResData.token && isInit)) {
+      // If upstream explicitly rejected the ticket (stop: true), or HTML/WatchLink is genuinely missing, refresh cleanly with 45s anti-storm cooldown!
+      const hasValidLocalHtml = Boolean(eventId && playerCache.get(`casino_${eventId}`)?.html);
+      if (pingResData?.stop || (!pingResData && !hasValidLocalHtml) || (!pingResData?.token && isInit && !hasValidLocalHtml)) {
         const cooldownUntil = eventId ? (_pingRefreshCooldown.get(eventId) || 0) : 0;
         if (eventId && Date.now() >= cooldownUntil) {
-          _pingRefreshCooldown.set(eventId, Date.now() + 15000);
+          _pingRefreshCooldown.set(eventId, Date.now() + 45000);
           didForceRefresh = true;
           console.log(
-            `[Proxy-Ping] Upstream rejected or expired ticket for ${eventId}. Refreshing full table & token cleanly...`,
+            `[Proxy-Ping] Upstream rejected or missing ticket for ${eventId}. Refreshing full table & token cleanly...`,
           );
           try {
-            await warmCasinoTable(eventId, true);
+            await warmCasinoTable(eventId, Boolean(pingResData?.stop));
             const healedToken = tableTokenCache.get(eventId);
             if (isTokenValid(healedToken)) {
               return {

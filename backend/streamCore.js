@@ -320,7 +320,7 @@ function proxyFetch(urlStr, options = {}, redirectCount = 0, retryCount = 0) {
             (res.statusCode === 502 ||
               res.statusCode === 503 ||
               res.statusCode === 504) &&
-            retryCount < 3
+            retryCount < (proxyUrl ? 1 : 2)
           ) {
             const delay = 150 * Math.pow(2, retryCount);
             return setTimeout(() => {
@@ -379,7 +379,7 @@ function proxyFetch(urlStr, options = {}, redirectCount = 0, retryCount = 0) {
             err.message.includes("ETIMEDOUT") ||
             err.message.includes("timed out") ||
             err.message.includes("socket hang up"));
-        if (isTransient && retryCount < 3) {
+        if (isTransient && retryCount < (proxyUrl ? 1 : 2)) {
           if (proxyUrl && err.message.includes("Proxy CONNECT")) {
             const eff = getEffectiveProxyUrl(proxyUrl, options.session);
             const staleAgent = _sessionAgentPool.get(eff);
@@ -1319,18 +1319,30 @@ class ProviderManager {
       prov.probeInFlight = true;
     }
 
+    let taskFailed = false;
+    let taskErrMsg = "";
     (async () => {
       try {
         const result = await nextItem.taskFn();
         nextItem.resolve(result);
       } catch (err) {
+        taskFailed = true;
+        taskErrMsg = err?.message || "Provider task failed";
         nextItem.reject(err);
       } finally {
-        prov.activeCount--;
+        prov.activeCount = Math.max(0, prov.activeCount - 1);
+        // CRITICAL: Always clear probeInFlight so a failed/timed-out probe NEVER permanently deadlocks HALF_OPEN!
+        if (prov.probeInFlight) {
+          prov.probeInFlight = false;
+          if (taskFailed && prov.state === "HALF_OPEN") {
+            this.tripCooldown(provKey, CONFIG.cooldownMs, `Probe aborted: ${taskErrMsg}`);
+          }
+        }
         prov.lastRequestTime = Date.now();
         setTimeout(() => this._processQueue(provKey), prov.minIntervalMs);
       }
     })().catch((err) => {
+      prov.probeInFlight = false;
       try {
         nextItem.reject(err);
       } catch (_) {}
@@ -1483,7 +1495,7 @@ async function getWatchUrl(eventId, options = {}) {
         (k) => k !== activeKey,
       );
       const providerList = [activeKey, ...fallbackKeys];
-      const maxRetries = CONFIG.maxRetries;
+      const maxRetries = Math.min(1, CONFIG.maxRetries);
       const backoffDelays = CONFIG.backoffMs;
       let lastError = null;
 
@@ -1500,7 +1512,7 @@ async function getWatchUrl(eventId, options = {}) {
             category: "rate_limiting",
             durationMs: 0,
             retries: 0,
-            circuitState: "OPEN",
+            circuitState: providerManager.getState(provKey),
             message: "Provider in cooldown, skipping to next provider",
           });
           continue;
@@ -1839,7 +1851,7 @@ async function getWatchUrl(eventId, options = {}) {
                       callErr.message.includes("ETIMEDOUT"));
 
                   if (isNetworkError && attempt < maxRetries) {
-                    const delay = backoffDelays[attempt] || 5000;
+                    const delay = Math.min(2000, backoffDelays[attempt] || 1500);
                     logAudit({
                       provider: provider.name,
                       tableId: eventId,
@@ -1852,6 +1864,16 @@ async function getWatchUrl(eventId, options = {}) {
                     });
                     await new Promise((r) => setTimeout(r, delay));
                     continue;
+                  }
+
+                  if (isNetworkError || callErr.message?.includes("Proxy CONNECT")) {
+                    providerManager.trackRequest(
+                      provKey,
+                      durationMs,
+                      false,
+                      504,
+                      callErr.message,
+                    );
                   }
 
                   throw callErr;
@@ -2196,12 +2218,12 @@ async function prewarmAllTables() {
       streamProxy = require("./streamProxy");
     } catch (_) {}
 
-    // ONLY harvest/renew tables that have had a real viewer touch in the last 10 minutes
+    // ONLY harvest/renew tables that have a live viewer active in the last 3 minutes (stops idle proxy burn!)
     const activeTables = [];
     if (streamProxy && typeof streamProxy.isTableActive === "function") {
       await Promise.all(
         tableIds.map(async (id) => {
-          if (await streamProxy.isTableActive(id, 10 * 60 * 1000).catch(() => false)) {
+          if (await streamProxy.isTableActive(id, 3 * 60 * 1000).catch(() => false)) {
             activeTables.push(id);
           }
         }),
@@ -2209,6 +2231,14 @@ async function prewarmAllTables() {
     }
 
     if (activeTables.length === 0) {
+      return;
+    }
+
+    // If all casino providers are currently tripped OPEN, pause background harvesting to save proxy bandwidth
+    const anyProviderAvailable = ["shan444", "nice444", "boat444", "startexch", "cbtf"].some((k) =>
+      providerManager.isAvailable(k),
+    );
+    if (!anyProviderAvailable) {
       return;
     }
 
@@ -2264,7 +2294,7 @@ async function prewarmAllTables() {
           );
           ok = await streamProxy.renewTableTokenOnly(tableId);
           if (!ok) {
-            _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
+            _harvesterBackoffUntil.set(tableId, Date.now() + 120000);
           }
           await new Promise((r) => setTimeout(r, 700 + Math.floor(Math.random() * 400)));
           continue;
@@ -2283,14 +2313,14 @@ async function prewarmAllTables() {
         }
 
         if (!ok) {
-          _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
+          _harvesterBackoffUntil.set(tableId, Date.now() + 120000);
         }
 
         // Natural human browsing delay (2.0s + 500ms jitter)
         const delay = 2000 + Math.floor(Math.random() * 500);
         await new Promise((r) => setTimeout(r, delay));
       } catch (err) {
-        _harvesterBackoffUntil.set(tableId, Date.now() + 60000);
+        _harvesterBackoffUntil.set(tableId, Date.now() + 120000);
         console.warn(`[Harvester Daemon] Warning for table ${tableId}:`, err.message);
       }
     }
